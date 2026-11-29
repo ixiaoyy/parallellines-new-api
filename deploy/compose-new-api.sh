@@ -36,9 +36,30 @@ if [ -e "$marker" ] || [ -L "$marker" ]; then
         *) COMPOSE_FILE="$COMPOSE_FILE:$overlay" ;;
     esac
     export COMPOSE_FILE
-    if ! timeout 25 docker compose config --quiet; then
-        echo 'compose-new-api: workspace-ai Compose preflight failed' >&2
+    # Load the persisted profile along the official stack's existing default environment.
+    profile=.deployment/workspace-ai-compose.env
+    service_env=.deployment/workspace-ai-service.env
+    if [ -L "$profile" ] || [ ! -f "$profile" ] || [ ! -s "$profile" ] ||
+       [ -L "$service_env" ] || [ ! -f "$service_env" ] || [ ! -s "$service_env" ]; then
+        echo 'compose-new-api: workspace-ai needs the persisted profile and private service env file' >&2
         exit 1
+    fi
+    if [ -n "${COMPOSE_ENV_FILES:-}" ]; then
+        echo 'compose-new-api: verify the existing Compose env-file chain before attaching workspace-ai' >&2
+        exit 1
+    fi
+    if [ -f .env ]; then
+        set -- --env-file .env --env-file "$profile" "$@"
+        timeout 25 docker compose --env-file .env --env-file "$profile" config --quiet || {
+            echo 'compose-new-api: workspace-ai Compose preflight failed' >&2
+            exit 1
+        }
+    else
+        set -- --env-file "$profile" "$@"
+        timeout 25 docker compose --env-file "$profile" config --quiet || {
+            echo 'compose-new-api: workspace-ai Compose preflight failed' >&2
+            exit 1
+        }
     fi
 fi
 

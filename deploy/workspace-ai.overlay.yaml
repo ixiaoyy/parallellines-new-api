@@ -1,6 +1,8 @@
 # 适用现网官方服务栈（使用项目 default 网络）；保留原有 OAuth、Chat 和 Tavern 路径。
 services:
   newapi:
+    env_file:
+      - ./.deployment/workspace-ai-service.env
     environment:
       WORKSPACE_AI_ENABLED: ${WORKSPACE_AI_ENABLED:-false}
       WORKSPACE_AI_EXCHANGE_URL: https://www.pingxingxian.space:8443/api/v1/workspace/ai/redeem

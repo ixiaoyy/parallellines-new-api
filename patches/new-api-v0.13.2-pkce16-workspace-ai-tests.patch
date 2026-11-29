@@ -1,0 +1,302 @@
+diff --git a/router/workspace_ai_integration_test.go b/router/workspace_ai_integration_test.go
+new file mode 100644
+--- /dev/null
++++ b/router/workspace_ai_integration_test.go
+@@ -0,0 +1,297 @@
++package router
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/i18n"
++	"github.com/QuantumNous/new-api/middleware"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/QuantumNous/new-api/setting/ratio_setting"
++	"github.com/gin-gonic/gin"
++	"gorm.io/gorm/logger"
++)
++
++// 使用内存 SQLite、一次性兑换替身及仅监听本机的模型服务，走实际路由和原生计费。
++func TestWorkspaceAINativeWallet(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	if err := i18n.Init(); err != nil {
++		t.Fatal(err)
++	}
++	db, logs, path, master := model.DB, model.LOG_DB, common.SQLitePath, common.IsMasterNode
++	redis, batch, memory := common.RedisEnabled, common.BatchUpdateEnabled, common.MemoryCacheEnabled
++	logEnabled, retry, count := common.LogConsumeEnabled, common.RetryTimes, constant.CountToken
++	streamTimeout := constant.StreamingTimeout
++	prices := ratio_setting.ModelPrice2JSONString()
++	t.Setenv("SQL_DSN", "local")
++	t.Setenv("SQL_MAX_OPEN_CONNS", "1")
++	t.Setenv("WORKSPACE_AI_ENABLED", "false")
++	t.Setenv("PL_PLATFORM_DEFAULT_MODEL", "gpt-6-luna")
++	common.SQLitePath = "file:workspace-ai-integration?mode=memory&cache=shared"
++	common.IsMasterNode, common.RedisEnabled, common.BatchUpdateEnabled, common.MemoryCacheEnabled = false, false, false, false
++	common.LogConsumeEnabled, common.RetryTimes, constant.CountToken = true, 2, false
++	constant.StreamingTimeout = 10
++	if err := model.InitDB(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		conn, _ := model.DB.DB()
++		_ = conn.Close()
++		model.DB, model.LOG_DB, common.SQLitePath, common.IsMasterNode = db, logs, path, master
++		common.RedisEnabled, common.BatchUpdateEnabled, common.MemoryCacheEnabled = redis, batch, memory
++		common.LogConsumeEnabled, common.RetryTimes, constant.CountToken = logEnabled, retry, count
++		constant.StreamingTimeout = streamTimeout
++		_ = ratio_setting.UpdateModelPriceByJSONString(prices)
++	})
++	model.DB.Logger = logger.Default.LogMode(logger.Silent)
++	model.LOG_DB = model.DB
++	if err := model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.CustomOAuthProvider{},
++		&model.UserOAuthBinding{}, &model.Channel{}, &model.Ability{}, &model.UserSubscription{}, &model.Log{}); err != nil {
++		t.Fatal(err)
++	}
++	insert := func(row any) {
++		t.Helper()
++		if err := model.DB.Create(row).Error; err != nil {
++			t.Fatal(err)
++		}
++	}
++	insert(&model.CustomOAuthProvider{Id: 1, Name: "fixture", Slug: "pingxingxian", Enabled: true,
++		UserIdField: "sub", UserInfoEndpoint: model.OAuthRelayUserInfoURL})
++	const balance = 100000
++	const preference = `{"billing_preference":"subscription_only"}`
++	for i, quota := range []int{balance, 0} {
++		sub := fmt.Sprint(200 + i)
++		id := 500 + i
++		insert(&model.User{Id: id, Username: "user-" + sub, AffCode: sub, Role: common.RoleCommonUser,
++			Status: common.UserStatusEnabled, Group: "default", Quota: quota, Setting: preference})
++		insert(&model.UserOAuthBinding{UserId: id, ProviderId: 1, ProviderUserId: sub})
++	}
++
++	var generations atomic.Int32
++	var fail atomic.Bool
++	var waitForCancel atomic.Bool
++	started, disconnected := make(chan struct{}), make(chan struct{})
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		generations.Add(1)
++		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer fixture-model-key" ||
++			r.Header.Get("X-Workspace-AI-Ticket") != "" || r.Header.Get("Cookie") != "" {
++			t.Error("unexpected model path or credentials")
++		}
++		if waitForCancel.Load() {
++			// 读完请求体后，HTTP 服务端才能监测对端关闭连接。
++			if _, err := io.Copy(io.Discard, io.LimitReader(r.Body, 4096)); err != nil {
++				t.Error(err)
++			}
++			close(started)
++			select {
++			case <-r.Context().Done():
++				close(disconnected)
++			case <-time.After(3 * time.Second):
++				t.Error("gateway failed to cancel the model request")
++			}
++			return
++		}
++		if fail.Load() {
++			w.Header().Set("Content-Type", "application/json")
++			w.WriteHeader(http.StatusPaymentRequired)
++			_, _ = io.WriteString(w, `{"error":{"code":"insufficient_user_quota","message":"provider account"}}`)
++			return
++		}
++		var payload struct {
++			Messages []struct{ Role string }
++		}
++		if err := common.DecodeJson(r.Body, &payload); err != nil ||
++			len(payload.Messages) != 3 || payload.Messages[1].Role != "assistant" {
++			t.Error("follow-up did not reach the native upstream")
++		}
++		w.Header().Set("Content-Type", "text/event-stream")
++		_, _ = io.WriteString(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6-luna\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":\"stop\"}]}\n\n"+
++			"data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6-luna\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n"+
++			"data: [DONE]\n\n")
++	}))
++	defer upstream.Close()
++	insert(&model.Channel{Id: 701, Type: constant.ChannelTypeOpenAI, Name: "workspace-only fixture",
++		Key: "fixture-model-key", Status: common.ChannelStatusEnabled, BaseURL: &upstream.URL,
++		Models: "gpt-6-luna", Group: "default"})
++	insert(&model.Ability{Group: "default", Model: "gpt-6-luna", ChannelId: 701, Enabled: true})
++	if err := ratio_setting.UpdateModelPriceByJSONString(`{"gpt-6-luna":0.001}`); err != nil {
++		t.Fatal(err)
++	}
++	service.InitHttpClient()
++
++	type claim struct{ sub, digest, code string }
++	var ticketLock sync.Mutex
++	entries := map[string]claim{}
++	exchange := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/workspace/ai/redeem" ||
++			r.Header.Get("Authorization") != "Bearer "+strings.Repeat("S", 43) {
++			t.Error("unexpected exchange request")
++		}
++		var proof struct{ Ticket, Digest string }
++		if err := common.DecodeJson(r.Body, &proof); err != nil {
++			t.Error(err)
++		}
++		ticketLock.Lock()
++		value := entries[proof.Ticket]
++		delete(entries, proof.Ticket)
++		ticketLock.Unlock()
++		w.Header().Set("Content-Type", "application/json")
++		if value.digest != proof.Digest {
++			w.WriteHeader(http.StatusUnauthorized)
++			_, _ = io.WriteString(w, `{"error":{"code":"workspace_ai_ticket_invalid"}}`)
++			return
++		}
++		if value.code != "" {
++			w.WriteHeader(http.StatusUnauthorized)
++			body, _ := common.Marshal(gin.H{"error": gin.H{"code": value.code}})
++			_, _ = w.Write(body)
++			return
++		}
++		body, _ := common.Marshal(gin.H{"sub": value.sub})
++		_, _ = w.Write(body)
++	}))
++	defer exchange.Close()
++	t.Setenv("WORKSPACE_AI_SERVICE_SECRET", strings.Repeat("S", 43))
++	t.Setenv("WORKSPACE_AI_EXCHANGE_URL", exchange.URL+"/api/v1/workspace/ai/redeem")
++
++	router := gin.New()
++	router.Use(middleware.RequestId())
++	SetRelayRouter(router)
++	requestContext := func(ctx context.Context, method, path, key, ticket, body string) *httptest.ResponseRecorder {
++		req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
++		req.Header.Set("Authorization", "Bearer "+key)
++		req.Header.Set("X-Workspace-AI-Ticket", ticket)
++		req.Header.Set("Content-Type", "application/json")
++		req.Header.Set("Cookie", "browser=must-not-forward")
++		res := httptest.NewRecorder()
++		router.ServeHTTP(res, req)
++		return res
++	}
++	request := func(method, path, key, ticket, body string) *httptest.ResponseRecorder {
++		return requestContext(context.Background(), method, path, key, ticket, body)
++	}
++	require := func(response *httptest.ResponseRecorder, status int, text string) {
++		t.Helper()
++		if response.Code != status || !strings.Contains(response.Body.String(), text) {
++			t.Fatalf("want %d %q: got %d %s", status, text, response.Code, response.Body.String())
++		}
++	}
++	policy := func() *httptest.ResponseRecorder {
++		return request("GET", "/workspace-ai/v1/policy", "", "", "")
++	}
++	require(policy(), 404, "")
++	t.Setenv("WORKSPACE_AI_ENABLED", "true")
++	require(policy(), 200, `"default_model":"gpt-6-luna"`)
++	t.Setenv("PL_PLATFORM_DEFAULT_MODEL", "not-approved")
++	require(policy(), 503, "")
++	t.Setenv("PL_PLATFORM_DEFAULT_MODEL", "gpt-6-luna")
++	const single = `{"model":"gpt-6-luna","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":128,"messages":[{"role":"user","content":"fixture question"}]}`
++	const follow = `{"model":"gpt-6-luna","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":128,"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"},{"role":"user","content":"three"}]}`
++	secret := strings.Repeat("S", 43)
++	call := func(ticket, body string) *httptest.ResponseRecorder {
++		return request("POST", middleware.WorkspaceAIPath, secret, ticket, body)
++	}
++	issue := func(id byte, sub, body, code string) string {
++		ticket := strings.Repeat(string(id), 43)
++		digest := sha256.Sum256([]byte(body))
++		ticketLock.Lock()
++		entries[ticket] = claim{sub, hex.EncodeToString(digest[:]), code}
++		ticketLock.Unlock()
++		return ticket
++	}
++	fake := strings.Repeat("T", 43)
++	require(request("POST", middleware.WorkspaceAIPath, "invalid", fake, single), 401, "")
++	require(call(fake, strings.Replace(single, "gpt-6-luna", "not-approved", 1)), 403, "")
++	require(call(fake, strings.Replace(single, `"role":"user"`, `"role":"system"`, 1)), 400, "")
++	require(call(fake, strings.Replace(single, `"stream":true`, `"tools":[],"stream":true`, 1)), 400, "")
++	require(call(fake, strings.Repeat(" ", 96*1024+1)), 413, "")
++	require(call(issue('a', "200", single, ""), single+" "), 401, "workspace_ai_ticket_invalid")
++	require(call(strings.Repeat("a", 43), single), 401, "workspace_ai_ticket_invalid")
++	require(call(issue('b', "200", single, "unified_login_required"), single), 401, "workspace_ai_session_invalid")
++	require(call(issue('c', "999", single, ""), single), 403, "workspace_ai_account_unbound")
++	require(call(issue('d', "201", single, ""), single), 403, "insufficient_user_quota")
++	if generations.Load() != 0 {
++		t.Fatal("a rejected request reached the model")
++	}
++	require(call(issue('e', "200", follow, ""), follow), 200, "fixture answer")
++	require(call(strings.Repeat("e", 43), follow), 401, "workspace_ai_ticket_invalid")
++
++	var payer model.User
++	var record model.Log
++	if err := model.DB.First(&payer, 500).Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := model.DB.Where("type = ? AND user_id = ?", model.LogTypeConsume, payer.Id).First(&record).Error; err != nil {
++		t.Fatal(err)
++	}
++	if record.Quota <= 0 || payer.Quota != balance-record.Quota || record.TokenName != "Workspace AI internal" ||
++		record.PromptTokens != 7 || record.CompletionTokens != 3 || payer.Setting != preference {
++		t.Fatalf("native settlement/debit mismatch: remaining %d, billed %d, token usage %d/%d",
++			payer.Quota, record.Quota, record.PromptTokens, record.CompletionTokens)
++	}
++	var token model.Token
++	if err := model.DB.Where("user_id = ? AND internal_purpose = ?", payer.Id, model.WorkspaceAITokenPurpose).First(&token).Error; err != nil {
++		t.Fatal(err)
++	}
++	require(request("POST", "/v1/chat/completions", token.Key, "", single), 401, "")
++	fail.Store(true)
++	require(call(issue('f', "200", follow, ""), follow), 502, "")
++	if generations.Load() != 2 {
++		t.Fatal("a failed generation was retried")
++	}
++	checkRefund := func() {
++		t.Helper()
++		deadline := time.Now().Add(time.Second)
++		for {
++			quota, err := model.GetUserQuota(payer.Id, true)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if quota == payer.Quota {
++				return
++			}
++			if time.Now().After(deadline) {
++				t.Fatalf("failed model call was not refunded: %d, expected %d", quota, payer.Quota)
++			}
++			time.Sleep(10 * time.Millisecond)
++		}
++	}
++	checkRefund()
++	waitForCancel.Store(true)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	finished := make(chan *httptest.ResponseRecorder, 1)
++	ticket := issue('g', "200", follow, "")
++	go func() { finished <- requestContext(ctx, "POST", middleware.WorkspaceAIPath, secret, ticket, follow) }()
++	select {
++	case <-started:
++		cancel()
++	case <-time.After(time.Second):
++		t.Fatal("model request did not start")
++	}
++	select {
++	case <-disconnected:
++	case <-time.After(time.Second):
++		t.Fatal("model request was not cancelled")
++	}
++	select {
++	case res := <-finished:
++		require(res, 502, "")
++	case <-time.After(time.Second):
++		t.Fatal("gateway did not finish the cancelled request")
++	}
++	checkRefund()
++}

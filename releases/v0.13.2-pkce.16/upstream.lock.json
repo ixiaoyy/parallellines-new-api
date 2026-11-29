@@ -1,0 +1,45 @@
+{
+  "application_version": "v0.13.2-pkce.16",
+  "status": "local-workspace-ai-candidate-unpublished",
+  "production_ready": false,
+  "base_application_version": "v0.13.2-pkce.15",
+  "base_release_lock_sha256": "859320f5b9bf3a1d90cc980f426a1b4d3a970d73ec8db008079249dbbe77e1b4",
+  "patch": {
+    "file": "patches/new-api-v0.13.2-pkce16-workspace-ai.patch",
+    "sha256": "e9389b58ca48c2978770cad13a8498f0bfd3c3f670c142c6c1f4fa2c589b9294"
+  },
+  "changed_source_files": {
+    "common/json.go": {
+      "bytes": 1618,
+      "sha256": "55a0033673634e3479094626055eb2c6433259ff46c8c178f85cb4755ece1df4"
+    },
+    "constant/context_key.go": {
+      "bytes": 3480,
+      "sha256": "bc348476906077d14387682bd96223f5dbaccc081d4b924c9695edb70cded2b2"
+    },
+    "controller/relay.go": {
+      "bytes": 22514,
+      "sha256": "39663f2e144e470db2bec8d22fee24c9b64e63c5b384b93cd5ae4605b505b542"
+    },
+    "middleware/oauth_relay.go": {
+      "bytes": 9642,
+      "sha256": "2b283b8087615214abcb6c00b2502447da84e1361458b938fcfb10f85fc674f3"
+    },
+    "middleware/workspace_ai.go": {
+      "bytes": 9093,
+      "sha256": "692d733767eba2fbb2bb149437f0022525993a15aa8754eb613ef5bee8ddcc17"
+    },
+    "model/oauth_relay.go": {
+      "bytes": 8076,
+      "sha256": "d9ee3e148e6fc02492b7c46c44eba875d65a98f403ecd96ad0b8e97fbe85576b"
+    },
+    "relay/channel/api_request.go": {
+      "bytes": 17752,
+      "sha256": "ee93c8e12b7f913e2f8439254f68e5389595dfda5ef366292620e63404c0fdcf"
+    },
+    "router/relay-router.go": {
+      "bytes": 8874,
+      "sha256": "289cc877347d1f0d98899ed43675bc5952b2046815ccbd60c2da2a42bb2d32c4"
+    }
+  }
+}

@@ -1,0 +1,15 @@
+# 适用现网官方服务栈（使用项目 default 网络）；保留原有 OAuth、Chat 和 Tavern 路径。
+services:
+  newapi:
+    environment:
+      WORKSPACE_AI_ENABLED: ${WORKSPACE_AI_ENABLED:-false}
+      WORKSPACE_AI_EXCHANGE_URL: https://www.pingxingxian.space:8443/api/v1/workspace/ai/redeem
+    networks:
+      default: {}
+      workspace_ai:
+        ipv4_address: ${WORKSPACE_AI_NEW_API_IP:?Set the reviewed Workspace AI New API address}
+
+networks:
+  workspace_ai:
+    external: true
+    name: parallellines-workspace-ai

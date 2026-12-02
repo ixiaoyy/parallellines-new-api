@@ -17,5 +17,6 @@
       "bytes": 2531,
       "sha256": "bc9041f5da383de4ef1afa519aad18e016a4f465d47681206f4301f4b5144a6a"
     }
-  }
+  },
+  "dockerfile_runtime_sha256": "921c70b90da92cdc8465e462b07a9a74070bf3871903b7afd576552ad6588f53"
 }

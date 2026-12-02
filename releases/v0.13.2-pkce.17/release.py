@@ -27,6 +27,14 @@ def release_contract():
     base_lock, prior, _, original = PKCE16.release_contract()
     if base_lock["application_version"] != lock["base_application_version"]:
         raise RuntimeError("workspace_ai_base_version_mismatch")
+    runtime = RELEASE / "Dockerfile.runtime"
+    if BASE.digest(runtime) != lock["dockerfile_runtime_sha256"]:
+        raise RuntimeError("workspace_ai_runtime_changed")
+    label = 'LABEL org.opencontainers.image.version="' + lock["application_version"] + '"'
+    version_labels = [line for line in runtime.read_text(encoding="utf-8").splitlines()
+                      if line.startswith("LABEL org.opencontainers.image.version=")]
+    if version_labels != [label]:
+        raise RuntimeError("workspace_ai_runtime_version_mismatch")
     patch = REPO / lock["patch"]["file"]
     if BASE.digest(patch) != lock["patch"]["sha256"]:
         raise RuntimeError("workspace_ai_patch_changed")

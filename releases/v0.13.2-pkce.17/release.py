@@ -1,10 +1,11 @@
 """从冻结的 pkce.16 准备工作台看图候选，离线复用前端，不发布。"""
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import subprocess
 import sys
@@ -42,7 +43,24 @@ def release_contract():
 
 
 def verify_source(source, expected, prior):
-    PKCE16.verify_source(source, expected, prior)
+    """Verify all source bytes, using the historical Windows order for its Web identity."""
+    actual = PKCE16.PKCE15.PKCE10.file_set(source)
+    if actual.keys() != expected.keys() or any(
+        (actual[name]["sha256"] if isinstance(value, str) else actual[name]) != value
+        for name, value in expected.items()
+    ):
+        raise RuntimeError("workspace_ai_source_changed")
+    PKCE16.PKCE15.PKCE10.PREVIOUS.public_assets(source / "web/dist", prior)
+    entries = [
+        (name.removeprefix("web/"), info["sha256"])
+        for name, info in actual.items()
+        if name.startswith("web/") and not name.startswith("web/dist/")
+    ]
+    # The frozen .14 Web identity was made with pathlib.WindowsPath sorting.
+    # Keep that byte-for-byte identity when .17 is prepared on Linux, too.
+    entries.sort(key=lambda item: PureWindowsPath(item[0]))
+    if hashlib.sha256(json.dumps(entries).encode()).hexdigest() != prior["frontend_source_identity"]:
+        raise RuntimeError("workspace_ai_frontend_changed")
 
 
 def verify(source):

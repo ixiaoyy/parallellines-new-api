@@ -5,6 +5,7 @@ services:
       - ./.deployment/workspace-ai-service.env
     environment:
       WORKSPACE_AI_ENABLED: ${WORKSPACE_AI_ENABLED:-false}
+      WORKSPACE_AI_VISION_MODELS: ${WORKSPACE_AI_VISION_MODELS:-}
       WORKSPACE_AI_EXCHANGE_URL: https://www.pingxingxian.space:8443/api/v1/workspace/ai/redeem
     networks:
       default: {}

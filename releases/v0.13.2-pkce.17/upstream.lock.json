@@ -1,0 +1,21 @@
+{
+  "application_version": "v0.13.2-pkce.17",
+  "status": "local-workspace-vision-candidate-unpublished",
+  "production_ready": false,
+  "base_application_version": "v0.13.2-pkce.16",
+  "base_release_lock_sha256": "801d3e86a5d7839e419cefa95ec12fe8061045137637964f7183a34568aad75a",
+  "patch": {
+    "file": "patches/new-api-v0.13.2-pkce17-workspace-vision.patch",
+    "sha256": "b312b7044d649b1fbde3c6b2538ccd6520ae1955c450332231239ee4d4952614"
+  },
+  "changed_source_files": {
+    "middleware/workspace_ai.go": {
+      "bytes": 9797,
+      "sha256": "0f18d4b52681bb9ec7b2099563716563d7185080a74f494ee047fb7a40e7cfe4"
+    },
+    "middleware/workspace_ai_media.go": {
+      "bytes": 2531,
+      "sha256": "bc9041f5da383de4ef1afa519aad18e016a4f465d47681206f4301f4b5144a6a"
+    }
+  }
+}

@@ -1,0 +1,217 @@
+diff --git a/middleware/workspace_ai.go b/middleware/workspace_ai.go
+--- a/middleware/workspace_ai.go
++++ b/middleware/workspace_ai.go
+@@ -5,8 +5,9 @@
+ 	"context"
+ 	"crypto/sha256"
+ 	"crypto/subtle"
+ 	"encoding/hex"
++	"encoding/json"
+ 	"errors"
+ 	"io"
+ 	"net"
+ 	"net/http"
+@@ -27,8 +28,9 @@
+ 
+ const workspaceAIIdentityKey = string(constant.ContextKeyWorkspaceAIIdentity)
+ const WorkspaceAIPath = "/workspace-ai/internal/v1/chat/completions"
+ const workspaceMaxRequestBytes = 96 * 1024
++const workspaceMaxVisionBytes = 448 * 1024
+ const workspaceRedeemPath = "/api/v1/workspace/ai/redeem"
+ 
+ var workspaceProof = regexp.MustCompile("^[A-Za-z0-9_-]{32,128}$")
+ var workspaceSub = regexp.MustCompile("^[1-9][0-9]{0,19}$")
+@@ -84,9 +86,9 @@
+ 	if !slices.Contains(models, selected) {
+ 		c.AbortWithStatus(http.StatusServiceUnavailable)
+ 		return
+ 	}
+-	c.JSON(http.StatusOK, gin.H{"models": models, "default_model": selected})
++	c.JSON(http.StatusOK, gin.H{"models": models, "default_model": selected, "vision_models": workspaceVisionModels(models)})
+ }
+ 
+ // IsWorkspaceAI 区分已核验的工作台代理和原有 Chat、令牌 API、酒馆请求。
+ func IsWorkspaceAI(c *gin.Context) bool {
+@@ -101,38 +103,49 @@
+ 		Usage bool `json:"include_usage"`
+ 	} `json:"stream_options"`
+ 	MaxTokens int `json:"max_completion_tokens"`
+ 	Messages  []struct {
+-		Role    string `json:"role"`
+-		Content string `json:"content"`
++		Role    string          `json:"role"`
++		Content json.RawMessage `json:"content"`
+ 	} `json:"messages"`
+ }
+ 
+ func workspaceError(c *gin.Context, status int, code string) {
+ 	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"code": code, "type": "workspace_ai_error"}})
+ }
+ 
+ // validWorkspaceMessages 只接受主站契约中的单轮问题和可选的完整上一轮；不接收工具或系统指令字段。
+-func validWorkspaceMessages(body workspaceRequest) bool {
++func validWorkspaceMessages(body *workspaceRequest, visionAllowed bool) (bool, bool) {
++	if body == nil || !body.Stream || !body.Options.Usage || body.MaxTokens < 1 || body.MaxTokens > 2048 {
++		return false, false
++	}
+ 	var roles []string
+ 	switch len(body.Messages) {
+ 	case 1:
+ 		roles = []string{"user"}
+ 	case 3:
+ 		roles = []string{"user", "assistant", "user"}
+ 	default:
+-		return false
+-	}
+-	for i, message := range body.Messages {
++		return false, false
++	}
++	hasImage := false
++	for i := range body.Messages {
++		message := &body.Messages[i]
+ 		limit := 8 * 1024
+ 		if roles[i] == "assistant" {
+ 			limit = 64 * 1024
+ 		}
+-		if message.Role != roles[i] || len(message.Content) > limit || strings.TrimSpace(message.Content) == "" {
+-			return false
+-		}
+-	}
+-	return body.Stream && body.Options.Usage && body.MaxTokens >= 1 && body.MaxTokens <= 2048
++		if message.Role != roles[i] {
++			return false, false
++		}
++		canonical, image, ok := workspaceCanonicalContent(message.Content, limit, visionAllowed && i == len(body.Messages)-1)
++		if !ok {
++			return false, false
++		}
++		message.Content = canonical
++		hasImage = hasImage || image
++	}
++	return true, hasImage
+ }
+ 
+ // WorkspaceAIAuth 只接受主站内部服务凭据及绑定到请求字节的一次性票据。
+ func WorkspaceAIAuth(c *gin.Context) {
+@@ -152,20 +165,29 @@
+ 		len(tickets) != 1 || !workspaceProof.MatchString(tickets[0]) {
+ 		c.AbortWithStatus(http.StatusUnauthorized)
+ 		return
+ 	}
+-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, workspaceMaxRequestBytes+1))
+-	if err != nil || len(body) > workspaceMaxRequestBytes {
++	models, selected := workspaceModelPolicy()
++	vision := workspaceVisionModels(models)
++	maxBody := workspaceMaxRequestBytes
++	if len(vision) > 0 {
++		maxBody = workspaceMaxVisionBytes
++	}
++	body, err := io.ReadAll(io.LimitReader(c.Request.Body, int64(maxBody)+1))
++	if err != nil || len(body) > maxBody {
+ 		c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+ 		return
+ 	}
+ 	var message workspaceRequest
+-	if !utf8.Valid(body) || common.DecodeStrictJSON(bytes.NewReader(body), &message) != nil ||
+-		!validWorkspaceMessages(message) {
+-		c.AbortWithStatus(http.StatusBadRequest)
+-		return
+-	}
+-	models, selected := workspaceModelPolicy()
++	if !utf8.Valid(body) || common.DecodeStrictJSON(bytes.NewReader(body), &message) != nil {
++		c.AbortWithStatus(http.StatusBadRequest)
++		return
++	}
++	valid, hasImage := validWorkspaceMessages(&message, slices.Contains(vision, message.Model))
++	if !valid || (!hasImage && len(body) > workspaceMaxRequestBytes) {
++		c.AbortWithStatus(http.StatusBadRequest)
++		return
++	}
+ 	if !slices.Contains(models, selected) {
+ 		c.AbortWithStatus(http.StatusServiceUnavailable)
+ 		return
+ 	}
+diff --git a/middleware/workspace_ai_media.go b/middleware/workspace_ai_media.go
+new file mode 100644
+--- /dev/null
++++ b/middleware/workspace_ai_media.go
+@@ -0,0 +1,79 @@
++package middleware
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/json"
++	"image/jpeg"
++	"io"
++	"os"
++	"slices"
++	"strings"
++)
++
++const workspaceJPEGPrefix = "data:image/jpeg;base64,"
++const workspaceMaxImageBytes = 256 * 1024
++const workspaceMaxImageSide = 1600
++
++type workspaceImageURL struct {
++	URL string `json:"url"`
++}
++
++type workspacePart struct {
++	Type     string             `json:"type"`
++	Text     *string            `json:"text,omitempty"`
++	ImageURL *workspaceImageURL `json:"image_url,omitempty"`
++}
++
++func workspaceVisionModels(allowed []string) []string {
++	result := make([]string, 0)
++	for _, value := range strings.Split(os.Getenv("WORKSPACE_AI_VISION_MODELS"), ",") {
++		id := strings.TrimSpace(value)
++		if slices.Contains(allowed, id) && !slices.Contains(result, id) {
++			result = append(result, id)
++		}
++	}
++	return result
++}
++
++func workspaceValidJPEG(url string) bool {
++	data, ok := strings.CutPrefix(url, workspaceJPEGPrefix)
++	if !ok || len(data) > base64.StdEncoding.EncodedLen(workspaceMaxImageBytes) ||
++		strings.ContainsAny(data, "\r\n") {
++		return false
++	}
++	raw, err := base64.StdEncoding.Strict().DecodeString(data)
++	if err != nil || len(raw) > workspaceMaxImageBytes || !bytes.HasSuffix(raw, []byte{0xff, 0xd9}) {
++		return false
++	}
++	dims, err := jpeg.DecodeConfig(bytes.NewReader(raw))
++	return err == nil && dims.Width >= 1 && dims.Width <= workspaceMaxImageSide &&
++		dims.Height >= 1 && dims.Height <= workspaceMaxImageSide
++}
++
++// Accept only the Main-authenticated bounded image message; there are no remote URL fetches.
++func workspaceCanonicalContent(content json.RawMessage, textLimit int, allowImage bool) (json.RawMessage, bool, bool) {
++	var text string
++	if json.Unmarshal(content, &text) == nil {
++		if strings.TrimSpace(text) == "" || len(text) > textLimit {
++			return nil, false, false
++		}
++		canonical, _ := json.Marshal(text)
++		return canonical, false, true
++	}
++	if !allowImage {
++		return nil, false, false
++	}
++	var parts []workspacePart
++	parser := json.NewDecoder(bytes.NewReader(content))
++	parser.DisallowUnknownFields()
++	if parser.Decode(&parts) != nil || parser.Decode(new(any)) != io.EOF || len(parts) != 2 ||
++		parts[0].Type != "text" || parts[0].Text == nil || parts[0].ImageURL != nil ||
++		len(*parts[0].Text) > textLimit || strings.TrimSpace(*parts[0].Text) == "" ||
++		parts[1].Type != "image_url" || parts[1].Text != nil || parts[1].ImageURL == nil ||
++		!workspaceValidJPEG(parts[1].ImageURL.URL) {
++		return nil, false, false
++	}
++	canonical, err := json.Marshal(parts)
++	return canonical, true, err == nil
++}

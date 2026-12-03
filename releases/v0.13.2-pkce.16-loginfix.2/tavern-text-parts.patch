@@ -101,7 +101,7 @@ index f4028ec..101a1e0 100644
  		"usage":   gin.H{"prompt_tokens": usage.InputTokensTotal, "completion_tokens": usage.OutputTokens, "total_tokens": usage.InputTokensTotal + usage.OutputTokens}})
  }
 diff --git a/controller/tavern_flux_native_test.go b/controller/tavern_flux_native_test.go
-index 15616e5..650cabb 100644
+index 15616e5..4d9de6f 100644
 --- a/controller/tavern_flux_native_test.go
 +++ b/controller/tavern_flux_native_test.go
 @@ -92,7 +92,7 @@ func TestTavernFluxNativeSettlementBeforeReply(t *testing.T) {
@@ -122,7 +122,21 @@ index 15616e5..650cabb 100644
  		t.Fatal("successful response did not charge precisely the inviter")
  	}
  	call("$success", input, http.StatusConflict)
-@@ -378,3 +378,25 @@ func TestTavernFluxNativeSettlementBeforeReply(t *testing.T) {
+@@ -333,9 +333,12 @@ func TestTavernFluxNativeSettlementBeforeReply(t *testing.T) {
+ 	t.Setenv("TAVERN_SAKANA_BOT_BEARER", sakanaBot)
+ 	bot = sakanaBot
+ 	call("$sakana-cannot-borrow", input, http.StatusForbidden)
+-	for _, invalid := range []string{`""`, `null`, `"other"`, `"Sakana"`} {
++	for _, invalid := range []string{`""`, `null`, `"Sakana"`} {
+ 		admin("/model-options", otherScope+`,"role_id":`+invalid+"}", http.StatusBadRequest)
+ 	}
++	if unavailable := admin("/model-options", otherScope+`,"role_id":"other"}`, http.StatusServiceUnavailable); !strings.Contains(unavailable, "flux_role_unavailable") {
++		t.Fatal(unavailable)
++	}
+ 	picker := admin("/model-options", sakanaScope+"}", http.StatusOK)
+ 	if !strings.Contains(picker, `"can_edit":false`) {
+ 		t.Fatal(picker)
+@@ -378,3 +381,25 @@ func TestTavernFluxNativeSettlementBeforeReply(t *testing.T) {
  		t.Fatal("revoking Sakana interfered with Flux")
  	}
  }

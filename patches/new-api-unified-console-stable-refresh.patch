@@ -1,0 +1,84 @@
+diff --git a/web/src/components/auth/MainUnifiedBoundary.jsx b/web/src/components/auth/MainUnifiedBoundary.jsx
+index 1752344..db63357 100644
+--- a/web/src/components/auth/MainUnifiedBoundary.jsx
++++ b/web/src/components/auth/MainUnifiedBoundary.jsx
+@@ -43,7 +43,12 @@ export default function MainUnifiedBoundary({ children }) {
+       sequence = 0,
+       working = false,
+       pendingEvent = null,
+-      received = false;
++      received = false,
++      confirmedSession = null;
++    const hidePrivatePage = () => {
++      confirmedSession = null;
++      setReady(false);
++    };
+     const accept = async (event) => {
+       const data = event.data;
+       if (
+@@ -55,10 +60,11 @@ export default function MainUnifiedBoundary({ children }) {
+         typeof data.available !== 'boolean'
+       )
+         return;
+-      received = true;
+       if (!data.available) {
++        received = true;
+         sequence++;
+-        setReady(false);
++        pendingEvent = null;
++        hidePrivatePage();
+         setError('暂时无法确认登录状态，请稍后重试。');
+         return;
+       }
+@@ -71,8 +77,13 @@ export default function MainUnifiedBoundary({ children }) {
+             !/^[-_A-Za-z0-9]{32,128}$/.test(data.auth_epoch)))
+       )
+         return;
++      received = true;
++      const session = data.authenticated
++        ? JSON.stringify([data.subject, data.auth_epoch])
++        : null;
+       const own = ++sequence;
+-      setReady(false);
++      // 同一已验证会话后台复查，不卸载控制台；新身份或退出仍立即关门。
++      if (!session || session !== confirmedSession) hidePrivatePage();
+       if (working) {
+         pendingEvent = event;
+         return;
+@@ -104,6 +115,7 @@ export default function MainUnifiedBoundary({ children }) {
+           (!epoch || epoch === data.auth_epoch) &&
+           localStorage.getItem('user')
+         ) {
++          confirmedSession = session;
+           sessionStorage.setItem('pl-unified-epoch', data.auth_epoch);
+           sessionStorage.removeItem('pl-unified-attempt');
+           setError('');
+@@ -111,21 +123,24 @@ export default function MainUnifiedBoundary({ children }) {
+           return;
+         }
+         // 主体或浏览器登录代次不同，先销毁旧账号状态，再完整重走原 OIDC；不借旧身份静默恢复。
++        hidePrivatePage();
+         clearUnifiedPrivateCache();
+         dispatch({ type: 'logout' });
+-        const attempt = JSON.stringify([data.subject, data.auth_epoch]);
+-        if (sessionStorage.getItem('pl-unified-attempt') === attempt) {
++        if (sessionStorage.getItem('pl-unified-attempt') === session) {
+           setError('登录未完成，请重试。');
+           return;
+         }
+-        sessionStorage.setItem('pl-unified-attempt', attempt);
++        sessionStorage.setItem('pl-unified-attempt', session);
+         sessionStorage.setItem('pl-unified-epoch', data.auth_epoch);
+         const here = locationRef.current;
+         await startMainUnifiedLogin(
+           `${here.pathname}${here.search}${here.hash}`,
+         );
+       } catch (e) {
+-        if (!closed) setError('暂时无法确认登录状态，请稍后重试。');
++        if (!closed && own === sequence) {
++          hidePrivatePage();
++          setError('暂时无法确认登录状态，请稍后重试。');
++        }
+       } finally {
+         working = false;
+         if (pendingEvent && !closed) {

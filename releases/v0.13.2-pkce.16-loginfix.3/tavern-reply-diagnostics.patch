@@ -1,0 +1,370 @@
+diff --git a/controller/tavern_flux_native.go b/controller/tavern_flux_native.go
+index 101a1e0..4307e55 100644
+--- a/controller/tavern_flux_native.go
++++ b/controller/tavern_flux_native.go
+@@ -214,6 +214,38 @@ func fluxReservation(c *gin.Context, info *relaycommon.RelayInfo, upperInput, ma
+ }
+ 
+ // fluxNativeCompletion 只发一次受限纯文本调用；候选正文只在本函数缓冲，未结算不写响应。
++type fluxReplyDiagnostic struct {
++	code, finish string
++	replyBytes   int
++	usage        fluxReplyDiagnosticUsage
++}
++
++func (e *fluxReplyDiagnostic) Error() string { return e.code }
++
++type fluxReplyDiagnosticUsage struct {
++	available         bool
++	output, reasoning int
++}
++
++// Quantities are diagnostic only. They must never authorize settlement.
++func fluxDiagnosticUsage(raw json.RawMessage, cap int) fluxReplyDiagnosticUsage {
++	var usage struct {
++		Completion *int `json:"completion_tokens"`
++		Details    struct {
++			Reasoning *int `json:"reasoning_tokens"`
++		} `json:"completion_tokens_details"`
++	}
++	if json.Unmarshal(raw, &usage) != nil || usage.Completion == nil ||
++		*usage.Completion < 0 || *usage.Completion > cap {
++		return fluxReplyDiagnosticUsage{reasoning: -1}
++	}
++	result := fluxReplyDiagnosticUsage{available: true, output: *usage.Completion, reasoning: -1}
++	if value := usage.Details.Reasoning; value != nil && *value >= 0 && *value <= result.output {
++		result.reasoning = *value
++	}
++	return result
++}
++
+ func fluxNativeCompletion(c *gin.Context, provider *fluxChannel, input *fluxModelInput, inputBound, outputBound int) (*fluxModelOutput, *dto.OpenAIStandardUsage, int, error) {
+ 	if provider.info.OpenAIStandardPolicy != "" {
+ 		// 原厂模型使用原生 Chat Completion 上限字段，避免使用旧的 max_tokens 形式。
+@@ -273,8 +305,18 @@ func fluxNativeCompletion(c *gin.Context, provider *fluxChannel, input *fluxMode
+ 	if choice.FinishReason != "stop" && choice.FinishReason != "length" {
+ 		return nil, nil, response.StatusCode, errors.New("flux_model_reply_finish_invalid")
+ 	}
+-	if strings.TrimSpace(string(choice.Message.Content)) == "" || len(choice.Message.Content) > 16384 {
+-		return nil, nil, response.StatusCode, errors.New("flux_model_reply_text_invalid")
++	replyBytes := len(choice.Message.Content)
++	if strings.TrimSpace(string(choice.Message.Content)) == "" {
++		return nil, nil, response.StatusCode, &fluxReplyDiagnostic{
++			code: "flux_model_reply_text_empty", finish: choice.FinishReason, replyBytes: replyBytes,
++			usage: fluxDiagnosticUsage(result.Usage, outputBound),
++		}
++	}
++	if replyBytes > 16384 {
++		return nil, nil, response.StatusCode, &fluxReplyDiagnostic{
++			code: "flux_model_reply_text_too_large", finish: choice.FinishReason, replyBytes: replyBytes,
++			usage: fluxDiagnosticUsage(result.Usage, outputBound),
++		}
+ 	}
+ 	verified, err := service.ParseOpenAIStandardUsage(result.Usage, false)
+ 	if err != nil || verified.InputTokensTotal > inputBound || verified.OutputTokens > outputBound ||
+@@ -344,6 +386,11 @@ func runFluxNativeRelay(c *gin.Context, grant *model.TavernFluxGrant, payer *mod
+ 	result, usage, providerStatus, err := fluxNativeCompletion(c, provider, input, inputBound, outputBound)
+ 	elapsed := time.Since(started)
+ 	if err != nil {
++		var detail *fluxReplyDiagnostic
++		if errors.As(err, &detail) {
++			logger.LogError(c, fmt.Sprintf("tavern_flux_reply code=%s finish_reason=%s reply_bytes=%d usage_available=%t output_tokens=%d reasoning_tokens=%d max_completion_tokens=%d",
++				detail.code, detail.finish, detail.replyBytes, detail.usage.available, detail.usage.output, detail.usage.reasoning, outputBound))
++		}
+ 		failFluxNative(c, grant, eventID, err.Error(), providerStatus, elapsed)
+ 		return
+ 	}
+diff --git a/controller/tavern_flux_native_test.go b/controller/tavern_flux_native_test.go
+index 7b3988e..b8cb10c 100644
+--- a/controller/tavern_flux_native_test.go
++++ b/controller/tavern_flux_native_test.go
+@@ -94,7 +94,9 @@ func TestTavernFluxNativeSettlementBeforeReply(t *testing.T) {
+ 			t.Fatal("scoped call used the wrong channel credentials or leaked room identity")
+ 		}
+ 		text := `{"id":"fixture-result","object":"chat.completion","model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"me"},{"type":"text","text":"ow"}]},"finish_reason":"stop"}]` + usage + `}`
+-		if testReply != "" { text = testReply }
++		if testReply != "" {
++			text = testReply
++		}
+ 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(text)), Header: http.Header{"Content-Type": {"application/json"}}, Request: r}, nil
+ 	})}
+ 	r := gin.New()
+@@ -141,6 +143,259 @@ func TestTavernFluxNativeSettlementBeforeReply(t *testing.T) {
+ 	if requests != 1 || payerQuota(501) != 990 {
+ 		t.Fatal("duplicate event invoked or charged again")
+ 	}
++	for i, content := range []string{"null", `"   "`, `"` + strings.Repeat("界", 5461) + "ab" + `"`} {
++		testReply = `{"id":"fixture-result","object":"chat.completion","model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":` + content + `,"reasoning_content":"private fixture"},"finish_reason":"length"}]` + usage + "}"
++		event := "$no-visible-answer-" + string(rune('a'+i))
++		expected := "flux_model_reply_text_empty"
++		if i == 2 {
++			expected = "flux_model_reply_text_too_large"
++		}
++		if body := call(event, input, http.StatusBadGateway); !strings.Contains(body, expected) || strings.Contains(body, "private fixture") || payerQuota(501) != 990 {
++			t.Fatal("same failure class was not safely reproduced", body)
++		}
++	}
++	testReply = ""
++	usage = ""
++	if body := call("$missing_usage", input, http.StatusBadGateway); !strings.Contains(body, `"error":"flux_model_usage_unverifiable"`) ||
++		!strings.Contains(body, `"provider_status":200`) || !strings.Contains(body, `"elapsed_ms":`) {
++		t.Fatal("missing sanitized gateway diagnostic", body)
++	}
++	if payerQuota(501) != 990 {
++		t.Fatal("unverified usage was charged")
++	}
++	usage = `,"usage":{"prompt_tokens":16,"completion_tokens":2,"total_tokens":18}`
++	if err := db.Exec(`CREATE TRIGGER flux_fixture_fail_settlement BEFORE UPDATE ON tavern_flux_invocations WHEN NEW.state='wallet_settled' BEGIN SELECT RAISE(ABORT,'fixture settlement failure'); END;`).Error; err != nil {
++		t.Fatal(err)
++	}
++	call("$unknown_settlement", input, http.StatusServiceUnavailable)
++	if payerQuota(501) != 980 {
++		t.Fatal("uncertain settlement did not retain its original reservation")
++	}
++	var consumeCount int64
++	if err := db.Model(&model.Log{}).Where("type = ?", model.LogTypeConsume).Count(&consumeCount).Error; err != nil || consumeCount != 1 {
++		t.Fatalf("expected only one settled native log: %d %v", consumeCount, err)
++	}
++
++	// 两个房间各自走实际 HTTP 路由、原生价格及付款钱包，第三人始终不付款。
++	if err := db.Exec("DROP TRIGGER flux_fixture_fail_settlement").Error; err != nil {
++		t.Fatal(err)
++	}
++	firstRoom := room
++	if err := model.SettleTavernFluxWallet(db, grant.ID, firstRoom, "$unknown_settlement", 0, now, false, model.TavernRoleFlux); err != nil {
++		t.Fatal(err)
++	}
++	if err := db.Create(&model.User{Id: 503, Username: "second-payer", AffCode: "second-payer", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 1000, Group: "default"}).Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := db.Create(&model.UserOAuthBinding{UserId: 503, ProviderId: 1, ProviderUserId: "503"}).Error; err != nil {
++		t.Fatal(err)
++	}
++	secondRoom := "!flux-second:matrix.pingxingxian.space"
++	secondInviter := "@pl_503:matrix.pingxingxian.space"
++	second, err := model.CreateTavernFluxIntent(db, secondRoom, secondInviter, "503", "second room", "fixture-model", now, model.TavernRoleFlux)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := model.ConfirmTavernFluxIntent(db, second.ID, 503, 20, now); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := model.ActivateTavernFluxIntent(db, second.ID, secondRoom, secondInviter, "$second-invite", 503, now, model.TavernRoleFlux); err != nil {
++		t.Fatal(err)
++	}
++	room = secondRoom
++	call("$second-room-first", input, http.StatusOK)
++	if payerQuota(501) != 990 || payerQuota(503) != 990 || payerQuota(502) != 1000 {
++		t.Fatal("each room must charge only its inviter")
++	}
++
++	if err := model.RevokeTavernFluxGrant(db, grant.ID, 501); err != nil {
++		t.Fatal(err)
++	}
++	room = firstRoom
++	before := requests
++	call("$first-room-revoked", input, http.StatusForbidden)
++	if requests != before {
++		t.Fatal("revoked room reached the provider")
++	}
++	room = secondRoom
++	call("$second-room-still-active", input, http.StatusOK)
++	before = requests
++	call("$second-room-over-cap", input, http.StatusPaymentRequired)
++	if requests != before || payerQuota(501) != 990 || payerQuota(503) != 980 || payerQuota(502) != 1000 {
++		t.Fatal("revocation leaked across rooms or a hard cap was exceeded")
++	}
++	var logsB int64
++	if err := db.Model(&model.Log{}).Where("type = ? AND user_id = ?", model.LogTypeConsume, 503).Count(&logsB).Error; err != nil || logsB != 2 {
++		t.Fatalf("second room must record only its two settled requests: %d %v", logsB, err)
++	}
++
++	// 用现有 SQLite 钱包和模拟供应商验证切换中的模型、报价和实扣均取同一快照。
++	t.Setenv("TAVERN_FLUX_MODEL_ID", "gpt-6-luna")
++	if err := ratio_setting.UpdateModelPriceByJSONString(`{"fixture-model":0.00002,"gpt-6-luna":0.00002,"gpt-6.1-terra":0.00004,"gpt-6.1-sol":0.00006}`); err != nil {
++		t.Fatal(err)
++	}
++	if err := db.Model(&model.Channel{}).Where("id = ?", 701).Update("models", "fixture-model,gpt-6-luna,gpt-6.1-terra,gpt-6.1-sol").Error; err != nil {
++		t.Fatal(err)
++	}
++	for _, id := range []string{"gpt-6-luna", "gpt-6.1-terra"} {
++		if err := db.Create(&model.Ability{Group: "default", Model: id, ChannelId: 701, Enabled: true}).Error; err != nil {
++			t.Fatal(err)
++		}
++	}
++	admin := func(path, body string, want int) string {
++		t.Helper()
++		req := httptest.NewRequest(http.MethodPost, "/api/tavern-flux/intents"+path, strings.NewReader(body))
++		req.Header.Set("Authorization", "Bearer "+strings.Repeat("i", 40))
++		req.Header.Set("Content-Type", "application/json")
++		out := httptest.NewRecorder()
++		r.ServeHTTP(out, req)
++		if out.Code != want {
++			t.Fatalf("%s = %d want %d: %s", path, out.Code, want, out.Body.String())
++		}
++		return out.Body.String()
++	}
++	room = "!flux-switch:matrix.pingxingxian.space"
++	scope := `{"room_id":"!flux-switch:matrix.pingxingxian.space","inviter_mxid":"@pl_501:matrix.pingxingxian.space","subject":"501"`
++	empty := admin("/model-options", scope+"}", http.StatusOK)
++	if !strings.Contains(empty, `"selected_model_id":"gpt-6-luna"`) || !strings.Contains(empty, `"can_edit":false`) ||
++		!strings.Contains(empty, `"gpt-6.1-terra"`) || strings.Contains(empty, "gpt-6.1-sol") {
++		t.Fatal("invalid pre-invite options", empty)
++	}
++	invite := scope + `,"room_label":"switch","limit_usd_micros":0,"request_id":"11111111111111111111111111111111"`
++	inviteLuna := invite + `,"model_id":"gpt-6-luna"}`
++	var clicked map[string]string
++	if err := json.Unmarshal([]byte(admin("/invite", inviteLuna, http.StatusOK)), &clicked); err != nil || clicked["status"] != "confirmed" {
++		t.Fatalf("cannot confirm explicit model: %v", err)
++	}
++	if wrong := admin("/invite", invite+`,"model_id":"gpt-6.1-terra"}`, http.StatusConflict); !strings.Contains(wrong, "flux_model_changed") {
++		t.Fatal(wrong)
++	}
++	activationBody := `{"room_id":"!flux-switch:matrix.pingxingxian.space","inviter_mxid":"@pl_501:matrix.pingxingxian.space","invite_event_id":"$choose"}`
++	admin("/"+clicked["intent_id"]+"/activate", activationBody, http.StatusOK)
++	otherScope := strings.ReplaceAll(scope, "501", "503")
++	admin("/model-options", otherScope+"}", http.StatusForbidden)
++	admin("/set-model", otherScope+`,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.1-terra"}`, http.StatusForbidden)
++	admin("/set-model", scope+`,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.1-sol"}`, http.StatusConflict)
++	afterInvite := admin("/model-options", scope+"}", http.StatusOK)
++	if !strings.Contains(afterInvite, `"can_edit":true`) {
++		t.Fatal(afterInvite)
++	}
++	editBody := scope + `,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.1-terra"}`
++	var upstreamModels []string
++	var upstreamCode = http.StatusOK
++	fluxNativeHTTP = &http.Client{Transport: fluxFixtureTransport(func(req *http.Request) (*http.Response, error) {
++		var msg fluxModelInput
++		if err := json.NewDecoder(req.Body).Decode(&msg); err != nil {
++			t.Fatal(err)
++		}
++		upstreamModels = append(upstreamModels, msg.Model)
++		if len(upstreamModels) == 1 {
++			admin("/set-model", editBody, http.StatusOK)
++		}
++		raw := `{"id":"fixture-result","object":"chat.completion","model":"` + msg.Model + `","choices":[{"index":0,"message":{"role":"assistant","content":"meow"},"finish_reason":"stop"}]` + usage + `}`
++		if upstreamCode != http.StatusOK {
++			raw = "private fixture upstream body"
++		}
++		return &http.Response{StatusCode: upstreamCode, Body: io.NopCloser(strings.NewReader(raw)), Header: http.Header{"Content-Type": {"application/json"}}, Request: req}, nil
++	})}
++	input = strings.ReplaceAll(input, "fixture-model", "gpt-6-luna")
++	if held := call("$held-model", input, http.StatusOK); !strings.Contains(held, `"model":"gpt-6-luna"`) {
++		t.Fatal("held request incorrectly used new model", held)
++	}
++	if changed := call("$new-model", input, http.StatusOK); !strings.Contains(changed, `"model":"gpt-6.1-terra"`) {
++		t.Fatal("trusted path did not substitute room's new model", changed)
++	}
++	if len(upstreamModels) != 2 || upstreamModels[0] != "gpt-6-luna" || upstreamModels[1] != "gpt-6.1-terra" || payerQuota(501) != 960 || payerQuota(503) != 980 {
++		t.Fatalf("bad model/billing isolation: %v %d %d", upstreamModels, payerQuota(501), payerQuota(503))
++	}
++	var recorded []string
++	if err := db.Model(&model.Log{}).Where("type = ? AND user_id = ? AND model_name <> ?", model.LogTypeConsume, 501, "fixture-model").Order("id").Pluck("model_name", &recorded).Error; err != nil ||
++		len(recorded) != 2 || recorded[0] != upstreamModels[0] || recorded[1] != upstreamModels[1] {
++		t.Fatalf("held snapshot not preserved in consume log: %v %v", recorded, err)
++	}
++	admin("/set-model", editBody, http.StatusConflict)
++	admin("/invite", invite+"}", http.StatusOK)
++	admin("/invite", inviteLuna, http.StatusOK)
++	admin("/"+clicked["intent_id"]+"/activate", activationBody, http.StatusOK)
++	active := admin("/model-options", scope+"}", http.StatusOK)
++	if !strings.Contains(active, `"selected_model_id":"gpt-6.1-terra"`) {
++		t.Fatal("active invite retry reapplied original model", active)
++	}
++	var unaffected model.TavernFluxGrant
++	if err := db.Take(&unaffected, "id = ?", second.ID).Error; err != nil || unaffected.ModelID != "fixture-model" || unaffected.PayerID != 503 {
++		t.Fatal("editing another room changed payer or model")
++	}
++	call("$untrusted-model-selector", strings.ReplaceAll(input, "gpt-6-luna", "gpt-6.1-terra"), http.StatusBadRequest)
++	upstreamCode = http.StatusTooManyRequests
++	if result := call("$provider-rate-limit", input, http.StatusBadGateway); !strings.Contains(result, `"provider_status":429`) ||
++		!strings.Contains(result, "flux_model_http_rejected") || strings.Contains(result, "private fixture") || payerQuota(501) != 960 {
++		t.Fatal("HTTP rejection status or refunded wallet mismatch", result)
++	}
++
++	// 两个同房 Bot 只凭各自专用令牌识别，不能消费另一角色的授权。
++	fluxBot := bot
++	sakanaBot := strings.Repeat("s", 40)
++	sakanaScope := otherScope + `,"role_id":"sakana"`
++	t.Setenv("TAVERN_SAKANA_BOT_BEARER", "")
++	bot = sakanaBot
++	call("$missing-sakana", input, http.StatusUnauthorized)
++	t.Setenv("TAVERN_SAKANA_BOT_BEARER", fluxBot)
++	if disabled := admin("/model-options", sakanaScope+"}", http.StatusServiceUnavailable); !strings.Contains(disabled, "flux_role_unavailable") {
++		t.Fatal(disabled)
++	}
++	t.Setenv("TAVERN_SAKANA_BOT_BEARER", strings.Repeat("i", 40))
++	bot = strings.Repeat("i", 40)
++	call("$issuer-not-a-bot", input, http.StatusUnauthorized)
++	t.Setenv("TAVERN_SAKANA_BOT_BEARER", sakanaBot)
++	bot = sakanaBot
++	call("$sakana-cannot-borrow", input, http.StatusForbidden)
++	for _, invalid := range []string{`""`, `null`, `"Sakana"`} {
++		admin("/model-options", otherScope+`,"role_id":`+invalid+"}", http.StatusBadRequest)
++	}
++	if unavailable := admin("/model-options", otherScope+`,"role_id":"other"}`, http.StatusServiceUnavailable); !strings.Contains(unavailable, "flux_role_unavailable") {
++		t.Fatal(unavailable)
++	}
++	picker := admin("/model-options", sakanaScope+"}", http.StatusOK)
++	if !strings.Contains(picker, `"can_edit":false`) {
++		t.Fatal(picker)
++	}
++	sakanaIntent := sakanaScope + `,"room_label":"same room","limit_usd_micros":0,"request_id":"11111111111111111111111111111111","model_id":"gpt-6-luna"}`
++	var sakana map[string]string
++	if err := json.Unmarshal([]byte(admin("/invite", sakanaIntent, http.StatusOK)), &sakana); err != nil || len(sakana) != 2 || sakana["status"] != "confirmed" || sakana["intent_id"] == clicked["intent_id"] {
++		t.Fatal("invalid separate Sakana grant")
++	}
++	sakanaActivation := strings.NewReplacer("501", "503", "$choose", "$sakana_choose").Replace(activationBody)
++	admin("/"+sakana["intent_id"]+"/activate", sakanaActivation, http.StatusForbidden)
++	sakanaActivation = strings.TrimSuffix(sakanaActivation, "}") + `,"role_id":"sakana"}`
++	admin("/"+sakana["intent_id"]+"/activate", sakanaActivation, http.StatusOK)
++	admin("/model-options", scope+`,"role_id":"sakana"}`, http.StatusForbidden)
++	upstreamCode = http.StatusOK
++	if body := call("$both-roles", input, http.StatusOK); !strings.Contains(body, `"model":"gpt-6-luna"`) {
++		t.Fatal(body)
++	}
++	call("$both-roles", input, http.StatusConflict)
++	bot = fluxBot
++	if body := call("$both-roles", input, http.StatusOK); !strings.Contains(body, `"model":"gpt-6.1-terra"`) {
++		t.Fatal(body)
++	}
++	call("$both-roles", input, http.StatusConflict)
++	if payerQuota(501) != 940 || payerQuota(503) != 970 || payerQuota(502) != 1000 {
++		t.Fatal("same event crossed role or wallet accounting")
++	}
++	admin("/set-model", sakanaScope+`,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.1-terra"}`, http.StatusOK)
++	if flux := admin("/model-options", scope+"}", http.StatusOK); !strings.Contains(flux, `"selected_model_id":"gpt-6.1-terra"`) {
++		t.Fatal(flux)
++	}
++	if err := model.RevokeTavernFluxGrant(db, sakana["intent_id"], 503); err != nil {
++		t.Fatal(err)
++	}
++	bot = sakanaBot
++	call("$sakana-after-revoke", input, http.StatusForbidden)
++	bot = fluxBot
++	call("$flux-after-sakana-revoke", input, http.StatusOK)
++	if payerQuota(501) != 920 || payerQuota(503) != 970 {
++		t.Fatal("revoking Sakana interfered with Flux")
++	}
+ }
+ 
+ func TestTavernFluxReplyTextNormalization(t *testing.T) {
+@@ -164,3 +419,18 @@ func TestTavernFluxReplyTextNormalization(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestTavernFluxDiagnosticUsage(t *testing.T) {
++	valid := fluxDiagnosticUsage([]byte(`{"completion_tokens":384,"completion_tokens_details":{"reasoning_tokens":384}}`), 384)
++	if !valid.available || valid.output != 384 || valid.reasoning != 384 {
++		t.Fatalf("expected bounded usage quantities: %+v", valid)
++	}
++	for _, body := range []string{`{}`, `{"completion_tokens":385}`, `{"completion_tokens":-1}`} {
++		if invalid := fluxDiagnosticUsage([]byte(body), 384); invalid.available || invalid.reasoning != -1 {
++			t.Fatalf("invalid diagnostic quantities accepted: %+v", invalid)
++		}
++	}
++	if invalid := fluxDiagnosticUsage([]byte(`{"completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":4}}`), 384); !invalid.available || invalid.reasoning != -1 {
++		t.Fatalf("reasoning count not replaced by unknown: %+v", invalid)
++	}
++}

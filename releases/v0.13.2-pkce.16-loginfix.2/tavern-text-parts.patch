@@ -1,5 +1,5 @@
 diff --git a/controller/tavern_flux_native.go b/controller/tavern_flux_native.go
-index f4028ec..ed875c5 100644
+index f4028ec..101a1e0 100644
 --- a/controller/tavern_flux_native.go
 +++ b/controller/tavern_flux_native.go
 @@ -71,13 +71,48 @@ type fluxModelOutput struct {
@@ -92,6 +92,14 @@ index f4028ec..ed875c5 100644
  	}
  	verified, err := service.ParseOpenAIStandardUsage(result.Usage, false)
  	if err != nil || verified.InputTokensTotal > inputBound || verified.OutputTokens > outputBound ||
+@@ -324,6 +375,6 @@ func runFluxNativeRelay(c *gin.Context, grant *model.TavernFluxGrant, payer *mod
+ 	})
+ 	choice := result.Choices[0]
+ 	fluxResult(c, http.StatusOK, gin.H{"id": result.ID, "object": result.Object, "created": result.Created, "model": grant.ModelID,
+-		"choices": []gin.H{{"index": 0, "message": fluxTextMessage{Role: "assistant", Content: choice.Message.Content}, "finish_reason": choice.FinishReason}},
++		"choices": []gin.H{{"index": 0, "message": fluxTextMessage{Role: "assistant", Content: string(choice.Message.Content)}, "finish_reason": choice.FinishReason}},
+ 		"usage":   gin.H{"prompt_tokens": usage.InputTokensTotal, "completion_tokens": usage.OutputTokens, "total_tokens": usage.InputTokensTotal + usage.OutputTokens}})
+ }
 diff --git a/controller/tavern_flux_native_test.go b/controller/tavern_flux_native_test.go
 index 15616e5..650cabb 100644
 --- a/controller/tavern_flux_native_test.go

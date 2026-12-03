@@ -1,0 +1,142 @@
+diff --git a/controller/tavern_flux_native.go b/controller/tavern_flux_native.go
+index f4028ec..ed875c5 100644
+--- a/controller/tavern_flux_native.go
++++ b/controller/tavern_flux_native.go
+@@ -71,13 +71,48 @@ type fluxModelOutput struct {
+ 		FinishReason string `json:"finish_reason"`
+ 		Message      struct {
+ 			Role         string          `json:"role"`
+-			Content      string          `json:"content"`
++			Content      fluxReplyText   `json:"content"`
+ 			ToolCalls    json.RawMessage `json:"tool_calls"`
+ 			FunctionCall json.RawMessage `json:"function_call"`
+ 		} `json:"message"`
+ 	} `json:"choices"`
+ }
+ 
++type fluxReplyText string
++
++// Normalize provider text parts into the single string expected by the bot.
++func (t *fluxReplyText) UnmarshalJSON(raw []byte) error {
++	if bytes.Equal(raw, []byte("null")) {
++		*t = ""
++		return nil
++	}
++	var direct string
++	if json.Unmarshal(raw, &direct) == nil {
++		*t = fluxReplyText(direct)
++		return nil
++	}
++	var parts []struct {
++		Type string  `json:"type"`
++		Text *string `json:"text"`
++	}
++	decoder := json.NewDecoder(bytes.NewReader(raw))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&parts); err != nil || len(parts) == 0 || len(parts) > 128 {
++		return errFluxReplyContent
++	}
++	var b strings.Builder
++	for _, part := range parts {
++		if part.Type != "text" || part.Text == nil || len(*part.Text) > 16384-b.Len() {
++			return errFluxReplyContent
++		}
++		b.WriteString(*part.Text)
++	}
++	*t = fluxReplyText(b.String())
++	return nil
++}
++
++var errFluxReplyContent = errors.New("flux_model_reply_content_invalid")
++
+ func fluxEmptyJSON(raw json.RawMessage) bool {
+ 	value := strings.TrimSpace(string(raw))
+ 	return value == "" || value == "null" || value == "[]"
+@@ -214,16 +249,32 @@ func fluxNativeCompletion(c *gin.Context, provider *fluxChannel, input *fluxMode
+ 		return nil, nil, response.StatusCode, errors.New("flux_model_reply_unreadable")
+ 	}
+ 	var result fluxModelOutput
+-	if json.Unmarshal(raw, &result) != nil || result.ID == "" || len(result.ID) > 256 || result.Object != "chat.completion" ||
+-		result.Model != input.Model || result.ServiceTier != "" && result.ServiceTier != "default" || !fluxEmptyJSON(result.Error) ||
+-		len(result.Choices) != 1 {
+-		return nil, nil, response.StatusCode, errors.New("flux_model_plain_text_reply_required")
++	if err := json.Unmarshal(raw, &result); err != nil {
++		if errors.Is(err, errFluxReplyContent) {
++			return nil, nil, response.StatusCode, errFluxReplyContent
++		}
++		return nil, nil, response.StatusCode, errors.New("flux_model_reply_json_invalid")
++	}
++	if result.ID == "" || len(result.ID) > 256 || result.Object != "chat.completion" ||
++		!fluxEmptyJSON(result.Error) {
++		return nil, nil, response.StatusCode, errors.New("flux_model_reply_envelope_invalid")
++	}
++	if result.Model != input.Model || result.ServiceTier != "" && result.ServiceTier != "default" {
++		return nil, nil, response.StatusCode, errors.New("flux_model_reply_model_or_tier_mismatch")
++	}
++	if len(result.Choices) != 1 {
++		return nil, nil, response.StatusCode, errors.New("flux_model_reply_choice_count_invalid")
+ 	}
+ 	choice := result.Choices[0]
+-	if choice.Index != 0 || choice.Message.Role != "assistant" || strings.TrimSpace(choice.Message.Content) == "" ||
+-		len(choice.Message.Content) > 16384 || choice.FinishReason != "stop" && choice.FinishReason != "length" ||
++	if choice.Index != 0 || choice.Message.Role != "assistant" ||
+ 		!fluxEmptyJSON(choice.Message.ToolCalls) || !fluxEmptyJSON(choice.Message.FunctionCall) {
+-		return nil, nil, response.StatusCode, errors.New("flux_model_plain_text_reply_required")
++		return nil, nil, response.StatusCode, errors.New("flux_model_reply_choice_invalid")
++	}
++	if choice.FinishReason != "stop" && choice.FinishReason != "length" {
++		return nil, nil, response.StatusCode, errors.New("flux_model_reply_finish_invalid")
++	}
++	if strings.TrimSpace(string(choice.Message.Content)) == "" || len(choice.Message.Content) > 16384 {
++		return nil, nil, response.StatusCode, errors.New("flux_model_reply_text_invalid")
+ 	}
+ 	verified, err := service.ParseOpenAIStandardUsage(result.Usage, false)
+ 	if err != nil || verified.InputTokensTotal > inputBound || verified.OutputTokens > outputBound ||
+diff --git a/controller/tavern_flux_native_test.go b/controller/tavern_flux_native_test.go
+index 15616e5..650cabb 100644
+--- a/controller/tavern_flux_native_test.go
++++ b/controller/tavern_flux_native_test.go
+@@ -92,7 +92,7 @@ func TestTavernFluxNativeSettlementBeforeReply(t *testing.T) {
+ 		if r.URL.String() != base+"/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer fixture-channel-key" || r.Header.Get("X-Tavern-Room-Id") != "" {
+ 			t.Fatal("scoped call used the wrong channel credentials or leaked room identity")
+ 		}
+-		text := `{"id":"fixture-result","object":"chat.completion","model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":"meow"},"finish_reason":"stop"}]` + usage + `}`
++		text := `{"id":"fixture-result","object":"chat.completion","model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"me"},{"type":"text","text":"ow"}]},"finish_reason":"stop"}]` + usage + `}`
+ 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(text)), Header: http.Header{"Content-Type": {"application/json"}}, Request: r}, nil
+ 	})}
+ 	r := gin.New()
+@@ -132,7 +132,7 @@ func TestTavernFluxNativeSettlementBeforeReply(t *testing.T) {
+ 	if requests != 0 {
+ 		t.Fatal("disallowed request reached the fixture provider")
+ 	}
+-	if output := call("$success", input, http.StatusOK); !strings.Contains(output, "meow") || payerQuota(501) != 990 || payerQuota(502) != 1000 {
++	if output := call("$success", input, http.StatusOK); !strings.Contains(output, `"content":"meow"`) || payerQuota(501) != 990 || payerQuota(502) != 1000 {
+ 		t.Fatal("successful response did not charge precisely the inviter")
+ 	}
+ 	call("$success", input, http.StatusConflict)
+@@ -378,3 +378,25 @@ func TestTavernFluxNativeSettlementBeforeReply(t *testing.T) {
+ 		t.Fatal("revoking Sakana interfered with Flux")
+ 	}
+ }
++
++func TestTavernFluxReplyTextNormalization(t *testing.T) {
++	for _, tc := range []struct {
++		input, want string
++		bad         bool
++	}{
++		{`"hello"`, "hello", false},
++		{`[{"type":"text","text":"hi "},{"type":"text","text":"world"}]`, "hi world", false},
++		{`[{"type":"image_url","text":"not text"}]`, "", true},
++		{`[{"type":"text","text":"hidden","tool_calls":[]}]`, "", true},
++		{`[{"type":"text","text":null}]`, "", true},
++		{`{"type":"text","text":"not an array"}`, "", true},
++		{`[]`, "", true},
++		{`null`, "", false},
++	} {
++		var text fluxReplyText
++		err := json.Unmarshal([]byte(tc.input), &text)
++		if (err != nil) != tc.bad || string(text) != tc.want {
++			t.Errorf("input %q: got %q, %v", tc.input, text, err)
++		}
++	}
++}

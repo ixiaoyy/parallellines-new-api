@@ -32,19 +32,6 @@ diff --git a/controller/tavern_flux_native_test.go b/controller/tavern_flux_nati
  		if len(upstreamModels) == 1 {
  			admin("/set-model", editBody, http.StatusOK)
  		}
-@@ -333,9 +343,11 @@
- 	t.Setenv("TAVERN_SAKANA_BOT_BEARER", sakanaBot)
- 	bot = sakanaBot
- 	call("$sakana-cannot-borrow", input, http.StatusForbidden)
--	for _, invalid := range []string{`""`, `null`, `"other"`, `"Sakana"`} {
-+	for _, invalid := range []string{`""`, `null`, `"Sakana"`} {
- 		admin("/model-options", otherScope+`,"role_id":`+invalid+"}", http.StatusBadRequest)
- 	}
-+	// 合法但未启用的角色依照配置化目录的既有规则返回 503。
-+	admin("/model-options", otherScope+`,"role_id":"other"}`, http.StatusServiceUnavailable)
- 	picker := admin("/model-options", sakanaScope+"}", http.StatusOK)
- 	if !strings.Contains(picker, `"can_edit":false`) {
- 		t.Fatal(picker)
 @@ -350,6 +362,30 @@
  	sakanaActivation = strings.TrimSuffix(sakanaActivation, "}") + `,"role_id":"sakana"}`
  	admin("/"+sakana["intent_id"]+"/activate", sakanaActivation, http.StatusOK)

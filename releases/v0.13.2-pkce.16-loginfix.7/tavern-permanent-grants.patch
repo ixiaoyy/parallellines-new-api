@@ -1,0 +1,246 @@
+--- a/model/tavern_flux.go
++++ b/model/tavern_flux.go
+@@ -121,13 +121,21 @@
+ 	return &grant, nil
+ }
+ 
+-// Expired 在邀请前用短期意向截止，激活后用授权截止。
++// TavernFluxActiveDeadlineSQL 用于已经匹配 active 的查询；负数表示长期，保留绝对值供回退时恢复旧截止。
++const TavernFluxActiveDeadlineSQL = "(grant_expires_at < 0 OR grant_expires_at > ?)"
++
++// IsIndefinite 仅在活动态承认长期授权，不把已撤销状态解释为有效。
++func (g *TavernFluxGrant) IsIndefinite() bool {
++	return g.Status == TavernFluxActive && g.GrantExpiresAt < 0
++}
++
++// Expired 在邀请前保留短期意向截止；旧版活动授权仍有原截止，长期授权没有。
+ func (g *TavernFluxGrant) Expired(now int64) bool {
+ 	switch g.Status {
+ 	case TavernFluxPending, TavernFluxConfirmed:
+ 		return now >= g.IntentExpiresAt
+ 	case TavernFluxActive:
+-		return now >= g.GrantExpiresAt
++		return !g.IsIndefinite() && now >= g.GrantExpiresAt
+ 	default:
+ 		return false
+ 	}
+@@ -181,7 +189,7 @@
+ 			return ErrFluxInvalid
+ 		}
+ 		// 只有确实过期的旧授权让出唯一房键；撤销与结算记录仍留存。
+-		if err := tx.Model(&TavernFluxGrant{}).Where("active_room_id = ? AND role_id = ? AND status = ? AND grant_expires_at <= ?", room, role, TavernFluxActive, now).
++		if err := tx.Model(&TavernFluxGrant{}).Where("active_room_id = ? AND role_id = ? AND status = ? AND grant_expires_at >= 0 AND grant_expires_at <= ?", room, role, TavernFluxActive, now).
+ 			Updates(map[string]any{"active_room_id": nil, "status": TavernFluxExpired}).Error; err != nil {
+ 			return err
+ 		}
+@@ -200,7 +208,9 @@
+ 			return ErrFluxConflict
+ 		}
+ 		result := tx.Model(&TavernFluxGrant{}).Where("id = ? AND status = ? AND intent_expires_at > ? AND role_id = ?", intentID, TavernFluxConfirmed, now, role).
+-			Updates(map[string]any{"status": TavernFluxActive, "active_room_id": room, "invite_event_id": event})
++			// 只在确认同一真实邀请后的激活事务切到长期；翻转已校验的原期限以保留回退值。
++			Updates(map[string]any{"status": TavernFluxActive, "active_room_id": room, "invite_event_id": event,
++				"grant_expires_at": -g.GrantExpiresAt})
+ 		if result.Error != nil {
+ 			// 唯一索引是竞态的最终守卫；不得重试覆盖别人刚激活的记录。
+ 			if errors.Is(result.Error, gorm.ErrDuplicatedKey) {
+@@ -245,7 +255,7 @@
+ 		return nil, ErrFluxInvalid
+ 	}
+ 	var g TavernFluxGrant
+-	if err := db.Take(&g, "active_room_id = ? AND role_id = ? AND status = ? AND grant_expires_at > ?", room, role, TavernFluxActive, now).Error; err != nil {
++	if err := db.Take(&g, "active_room_id = ? AND role_id = ? AND status = ? AND "+TavernFluxActiveDeadlineSQL, room, role, TavernFluxActive, now).Error; err != nil {
+ 		return nil, err
+ 	}
+ 	if g.RoleID != role || g.RoomID != room || g.PayerID <= 0 || !g.validAuthorizedLimit() {
+@@ -271,7 +281,7 @@
+ 		if insert.RowsAffected != 1 {
+ 			return ErrFluxDuplicate
+ 		}
+-		active := tx.Model(&TavernFluxGrant{}).Where("id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND grant_expires_at > ? AND payer_id > 0 AND role_id = ?",
++		active := tx.Model(&TavernFluxGrant{}).Where("id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND "+TavernFluxActiveDeadlineSQL+" AND payer_id > 0 AND role_id = ?",
+ 			grantID, room, room, TavernFluxActive, now, role)
+ 		result := fluxReserveRoomBudget(active, amount).Update("quota_reserved", gorm.Expr("quota_reserved + ?", amount))
+ 		if result.Error != nil {
+--- a/model/tavern_flux_one_click.go
++++ b/model/tavern_flux_one_click.go
+@@ -73,7 +73,7 @@
+ 			}
+ 		}
+ 		var active TavernFluxGrant
+-		err = tx.Select("id").Take(&active, "active_room_id = ? AND role_id = ? AND status = ? AND grant_expires_at > ?", room, role, TavernFluxActive, now).Error
++		err = tx.Select("id").Take(&active, "active_room_id = ? AND role_id = ? AND status = ? AND "+TavernFluxActiveDeadlineSQL, room, role, TavernFluxActive, now).Error
+ 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+ 			return err
+ 		}
+--- a/model/tavern_flux_wallet.go
++++ b/model/tavern_flux_wallet.go
+@@ -50,7 +50,7 @@
+ 			return ErrFluxDuplicate
+ 		}
+ 		active := tx.Model(&TavernFluxGrant{}).Where(
+-			"id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND grant_expires_at > ? AND payer_id > 0 AND role_id = ?",
++			"id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND "+TavernFluxActiveDeadlineSQL+" AND payer_id > 0 AND role_id = ?",
+ 			grantID, room, room, TavernFluxActive, now, role,
+ 		)
+ 		// 账本和预留同一事务；报价后已切换模型时回滚这条待写的事件，不扣钱包。
+--- a/model/tavern_flux_output_limit.go
++++ b/model/tavern_flux_output_limit.go
+@@ -28,7 +28,7 @@
+ 		value = &next
+ 	}
+ 	updated := db.Model(&TavernFluxGrant{}).Where(
+-		"id = ? AND room_id = ? AND active_room_id = ? AND role_id = ? AND status = ? AND grant_expires_at > ? AND payer_id = ? AND model_id = ? AND COALESCE(max_output_tokens, ?) = ?",
++		"id = ? AND room_id = ? AND active_room_id = ? AND role_id = ? AND status = ? AND "+TavernFluxActiveDeadlineSQL+" AND payer_id = ? AND model_id = ? AND COALESCE(max_output_tokens, ?) = ?",
+ 		grant.ID, grant.RoomID, grant.RoomID, grant.RoleID, TavernFluxActive, now, grant.PayerID, grant.ModelID, TavernFluxDefaultOutputTokens, expected,
+ 	).Update("max_output_tokens", value)
+ 	if updated.Error != nil {
+--- a/model/tavern_flux_room_model.go
++++ b/model/tavern_flux_room_model.go
+@@ -29,13 +29,13 @@
+ 	return &grant, nil
+ }
+ 
+-// Extend the same grant exactly once for this expiry. Do not reset spent or
+-// reserved quota, move the payer, change the model, or reissue a Matrix invite.
++// RenewTavernFluxGrant 仅以同一确认时的已到期旧授权切到长期；不重置额度、付款人或模型。
+ func RenewTavernFluxGrant(db *gorm.DB, grant *TavernFluxGrant, expected, now int64) (int64, error) {
+ 	if grant.InviteEventID == nil || expected <= 0 || expected > now || grant.GrantExpiresAt != expected {
+ 		return 0, ErrFluxConflict
+ 	}
+-	expires := now + TavernFluxGrantTTL
++	// 负值表示长期；返还旧版时可恢复本次续期原本会写入的截止。
++	expires := -(now + TavernFluxGrantTTL)
+ 	result := db.Model(&TavernFluxGrant{}).
+ 		Where("id = ? AND room_id = ? AND role_id = ? AND invite_event_id = ? AND payer_id = ? AND grant_expires_at = ?", grant.ID, grant.RoomID, grant.RoleID, *grant.InviteEventID, grant.PayerID, expected).
+ 		Where(&TavernFluxGrant{InviterMXID: grant.InviterMXID, Subject: grant.Subject}).
+@@ -47,7 +47,7 @@
+ 	if result.Error != nil {
+ 		return 0, result.Error
+ 	}
+-	return expires, nil
++	return 0, nil
+ }
+ 
+ // SetTavernFluxRoomModel 只更新同一活动授权的型号。调用方须先核实新型号及付款人渠道；
+@@ -58,7 +58,7 @@
+ 	}
+ 	// 检查旧型号和活动房键与更新合并，避免过期、撤销、替换授权或并发编辑覆盖原选择。
+ 	scope := db.Model(&TavernFluxGrant{}).Where(
+-		"id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND grant_expires_at > ? AND payer_id = ? AND model_id = ? AND role_id = ? AND COALESCE(max_output_tokens, ?) = ?",
++		"id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND "+TavernFluxActiveDeadlineSQL+" AND payer_id = ? AND model_id = ? AND role_id = ? AND COALESCE(max_output_tokens, ?) = ?",
+ 		grant.ID, grant.RoomID, grant.RoomID, TavernFluxActive, now, grant.PayerID, expected, grant.RoleID, TavernFluxDefaultOutputTokens, grant.OutputTokenLimit(),
+ 	).Where(&TavernFluxGrant{InviterMXID: grant.InviterMXID, Subject: grant.Subject})
+ 	// 价格先核验；实际更新还须匹配核价时的用户组和仍启用的专用渠道能力。
+--- a/model/tavern_flux_role_migration.go
++++ b/model/tavern_flux_role_migration.go
+@@ -4,6 +4,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"slices"
++	"time"
+ 
+ 	"gorm.io/gorm"
+ )
+@@ -159,7 +160,10 @@
+ 			return err
+ 		}
+ 		if upgraded {
+-			return addTavernOutputLimitColumn(tx, grants)
++			if err := addTavernOutputLimitColumn(tx, grants); err != nil {
++				return err
++			}
++			return migrateTavernIndefiniteGrants(tx, time.Now().Unix())
+ 		}
+ 		var extras int64
+ 		if err := tx.Raw("SELECT COUNT(*) FROM sqlite_schema WHERE tbl_name = ? AND ((type = 'index' AND sql IS NOT NULL AND name NOT IN (?,?)) OR type = 'trigger')", fluxInvocationTable, fluxInvocationGrantIndex, fluxRecoveryIndex).Scan(&extras).Error; err != nil {
+@@ -210,8 +214,19 @@
+ 		if err := fluxVerifyRolesSchema(tx, grants, invocations, true); err != nil {
+ 			return err
+ 		}
+-		return addTavernOutputLimitColumn(tx, grants)
++		if err := addTavernOutputLimitColumn(tx, grants); err != nil {
++			return err
++		}
++		return migrateTavernIndefiniteGrants(tx, time.Now().Unix())
+ 	})
++}
++
++// migrateTavernIndefiniteGrants 幂等迁移仍有效的活动授权。保留旧时间的绝对值；不恢复过期、撤销或待确认记录。
++func migrateTavernIndefiniteGrants(tx *gorm.DB, cutoff int64) error {
++	return tx.Model(&TavernFluxGrant{}).
++		Where("status = ? AND active_room_id = room_id AND invite_event_id IS NOT NULL AND payer_id > 0 AND grant_expires_at > ?",
++			TavernFluxActive, cutoff).
++		UpdateColumn("grant_expires_at", gorm.Expr("-grant_expires_at")).Error
+ }
+ 
+ // addTavernOutputLimitColumn 在当前 SQLite 迁移事务内只加一列；不回填授权或账本。
+--- a/controller/tavern_flux.go
++++ b/controller/tavern_flux.go
+@@ -264,13 +264,15 @@
+ 
+ func fluxGrantJSON(g *model.TavernFluxGrant) gin.H {
+ 	expiresAt := g.IntentExpiresAt
+-	if g.GrantExpiresAt > 0 && (g.Status == model.TavernFluxActive || g.Status == model.TavernFluxConfirmed) {
++	if g.IsIndefinite() {
++		expiresAt = 0 // 活动授权为 0 表示无截止；待激活仍保留原时间字段。
++	} else if g.GrantExpiresAt > 0 && (g.Status == model.TavernFluxActive || g.Status == model.TavernFluxConfirmed) {
+ 		expiresAt = g.GrantExpiresAt
+ 	}
+ 	return gin.H{"intent_id": g.ID, "room_id": g.RoomID, "room_label": g.RoomLabel, "inviter_mxid": g.InviterMXID,
+ 		"status": g.Status, "model_id": g.ModelID, "quota_limit": g.QuotaLimit, "quota_max": model.TavernFluxMaxQuota,
+ 		"quota_spent": g.QuotaSpent, "quota_reserved": g.QuotaReserved, "quota_unit": "native",
+-		"quota_per_unit": common.QuotaPerUnit, "grant_duration_seconds": model.TavernFluxGrantTTL,
++		"quota_per_unit": common.QuotaPerUnit, "grant_duration_seconds": 0,
+ 		"intent_expires_at": g.IntentExpiresAt, "expires_at": expiresAt}
+ }
+ 
+@@ -439,7 +441,7 @@
+ 	}
+ 	var grants []model.TavernFluxGrant
+ 	now := fluxNow()
+-	err := model.DB.Where("payer_id = ?", payer).Where("(status = ? AND grant_expires_at > ?) OR (status = ? AND intent_expires_at > ?)",
++	err := model.DB.Where("payer_id = ?", payer).Where("(status = ? AND "+model.TavernFluxActiveDeadlineSQL+") OR (status = ? AND intent_expires_at > ?)",
+ 		model.TavernFluxActive, now, model.TavernFluxConfirmed, now).Order("intent_expires_at DESC, id").Limit(100).Find(&grants).Error
+ 	if err != nil {
+ 		fluxStoreError(c, err)
+--- a/web/src/pages/TavernFluxConsent.jsx
++++ b/web/src/pages/TavernFluxConsent.jsx
+@@ -97,12 +97,12 @@
+               <p>{tr('本房间任何成员 @Flux，都会使用你的 New API 钱包额度，不使用订阅额度。授权只对这个房间生效，可在此页撤销。', 'Any member mentioning Flux in this room uses your New API wallet balance, not subscription quota. This only applies to this room. You can revoke it here.')}</p>
+               <label htmlFor='tavern-flux-limit'>{tr('本房间上限', 'Room limit')} (USD)</label>
+               <Input id='tavern-flux-limit' inputMode='decimal' value={amount} onChange={setAmount} disabled={busy} />
+-              <p>{tr('此页可设最高：', 'Maximum allowed: ')}{amountText(view.quota_max)}{tr('。批准后 24 小时内有效。', '. Authorization is valid for 24 hours.')}</p>
++              <p>{tr('此页可设最高：', 'Maximum allowed: ')}{amountText(view.quota_max)}{tr('。邀请仍需及时确认；角色启用后，授权不会自动到期。', '. Confirm the invitation before it expires. Once active, the authorization does not expire automatically.')}</p>
+               {limitOK && <p>{tr('确认上限：', 'Confirm limit: ')}{amountText(nativeLimit)}</p>}
+               <Button htmlType='submit' type='primary' disabled={!limitOK || busy} loading={busy}>{tr('确认使用我的钱包额度', 'Use my wallet balance')}</Button>
+             </form>}
+             {view.status === 'confirmed' && <p role='status'>{tr('额度已确认。请回到原邀请弹窗启用 Flux。', 'Limit confirmed. Return to the invite dialog to activate Flux.')}</p>}
+-            {view.status === 'active' && <p role='status'>{tr('Flux 已在此房间启用。撤销后不再接受新的模型请求。', 'Flux is active in this room. Revoking stops new model requests.')}</p>}
++            {view.status === 'active' && <p role='status'>{tr('Flux 已在此房间启用，此授权不会自动到期。撤销后不再接受新的模型请求。', 'Flux is active in this room and this authorization does not expire automatically. Revoking stops new model requests.')}</p>}
+             {['active', 'confirmed', 'exhausted'].includes(view.status) && <Button type='danger' disabled={busy} onClick={(event) => submit(event, true)}>{tr('撤销本房间授权', 'Revoke this room’s authorization')}</Button>}
+             {['revoked', 'expired', 'exhausted'].includes(view.status) && <p role='status'>{tr('此授权已停用，不会发起新的模型请求。', 'This authorization is inactive. No new requests will be made.')}</p>}
+           </>}
+--- a/controller/tavern_flux_room_model.go
++++ b/controller/tavern_flux_room_model.go
+@@ -138,16 +138,16 @@
+ 	fluxResult(c, http.StatusOK, result)
+ }
+ 
+-// Renew only after an explicit owner's request. The authenticated homeserver
+-// attests the current native invitation; the gateway verifies the old payer.
++// RenewTavernFluxRoom 仅接受原付款人明确确认长期授权；旧的 24 小时页面不能代替这次确认。
+ func RenewTavernFluxRoom(c *gin.Context) {
+ 	identity := &fluxRoomIdentity{}
+ 	var invite *string
+ 	var expected *int64
++	var indefinite *bool
+ 	fields := identity.fields()
+-	fields["invite_event_id"], fields["expected_expires_at"] = &invite, &expected
++	fields["invite_event_id"], fields["expected_expires_at"], fields["indefinite"] = &invite, &expected, &indefinite
+ 	if !decodeExactFluxFields(c, fields, "role_id") || !identity.valid() ||
+-		invite == nil || !fluxEventID.MatchString(*invite) || expected == nil || *expected <= 0 {
++		invite == nil || !fluxEventID.MatchString(*invite) || expected == nil || *expected <= 0 || indefinite == nil || !*indefinite {
+ 		fluxError(c, http.StatusBadRequest, "flux_invalid_invite")
+ 		return
+ 	}

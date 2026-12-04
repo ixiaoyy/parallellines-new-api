@@ -1,0 +1,196 @@
+--- /dev/null
++++ b/controller/tavern_flux_indefinite_test.go
+@@ -0,0 +1,16 @@
++package controller
++
++import (
++	"testing"
++
++	"github.com/QuantumNous/new-api/model"
++)
++
++// TestTavernFluxIndefiniteAuthorizationResponse 不暴露内部回退编码，仍保留未启用邀请的实际期限。
++func TestTavernFluxIndefiniteAuthorizationResponse(t *testing.T) {
++	active := fluxGrantJSON(&model.TavernFluxGrant{Status: model.TavernFluxActive, GrantExpiresAt: -123, IntentExpiresAt: 100})
++	pending := fluxGrantJSON(&model.TavernFluxGrant{Status: model.TavernFluxPending, IntentExpiresAt: 100})
++	if active["expires_at"] != int64(0) || pending["expires_at"] != int64(100) || active["grant_duration_seconds"] != 0 {
++		t.Fatalf("active or pending expiration contract: %v / %v", active["expires_at"], pending["expires_at"])
++	}
++}
+--- a/controller/tavern_flux_renewal_test.go
++++ b/controller/tavern_flux_renewal_test.go
+@@ -71,7 +71,8 @@
+ 	issuer := strings.Repeat("i", 40)
+ 	base := `{"room_id":"` + room + `","subject":"501","inviter_mxid":"@pl_501:matrix.pingxingxian.space"`
+ 	proof := base + `,"invite_event_id":"$renew"`
+-	renew := proof + fmt.Sprintf(`,"expected_expires_at":%d}`, expires)
++	oldRenew := proof + fmt.Sprintf(`,"expected_expires_at":%d}`, expires)
++	renew := proof + fmt.Sprintf(`,"expected_expires_at":%d,"indefinite":true}`, expires)
+ 	if old := call("/model-options", issuer, base+"}", 200); strings.Contains(old, "renewable_expires_at") {
+ 		t.Fatal("legacy request exposed renewal metadata")
+ 	}
+@@ -80,7 +81,10 @@
+ 	}
+ 	call("/renew", issuer, strings.ReplaceAll(renew, "501", "503"), 403)
+ 	call("/renew", strings.Repeat("b", 40), renew, 401)
+-	call("/renew", issuer, renew, 200)
++	call("/renew", issuer, oldRenew, 400)
++	if result := call("/renew", issuer, renew, 200); !strings.Contains(result, `"expires_at":0`) {
++		t.Fatal("confirmed renewal did not become indefinite")
++	}
+ 	call("/renew", issuer, renew, 403)
+ 	var wallet model.User
+ 	if err := db.First(&wallet, 501).Error; err != nil || wallet.Quota != 100 {
+--- /dev/null
++++ b/model/tavern_flux_indefinite_test.go
+@@ -0,0 +1,81 @@
++package model
++
++import (
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++)
++
++// TestTavernFluxIndefiniteActivation 保留已启用角色和原付款人，跨过旧截止仍可预留和改档，撤销后停止。
++func TestTavernFluxIndefiniteActivation(t *testing.T) {
++	db := newFluxWalletTestDB(t)
++	n := fluxWalletTestNow
++	createFluxWalletUser(t, db, 73, 300, common.UserStatusEnabled)
++	room, inviter := "!permanent:test", "@pl_73:test"
++	g, err := CreateTavernFluxIntent(db, room, inviter, "fixture", "fixture", "fixture", n, TavernRoleSakana)
++	mustFluxWallet(t, err)
++	g, err = ConfirmTavernFluxIntent(db, g.ID, 73, 200, n+1)
++	mustFluxWallet(t, err)
++	oldDeadline := g.GrantExpiresAt
++	active, err := ActivateTavernFluxIntent(db, g.ID, room, inviter, "$new", 73, n+2, TavernRoleSakana)
++	mustFluxWallet(t, err)
++	if !active.IsIndefinite() || active.GrantExpiresAt != -oldDeadline {
++		t.Fatal("activation did not retain the rollback timestamp")
++	}
++	later := oldDeadline + 3*TavernFluxGrantTTL
++	lookup, err := GetTavernFluxActiveRoom(db, room, later, TavernRoleSakana)
++	mustFluxWallet(t, err)
++	if lookup.PayerID != 73 || lookup.QuotaLimit != 200 {
++		t.Fatal("long-lived grant changed its payer or room limit")
++	}
++	mustFluxWallet(t, SetTavernFluxOutputLimit(db, lookup, TavernFluxDefaultOutputTokens, 7680, later))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, g.ID, room, "$far-later", "fixture", 10, later, TavernRoleSakana, 7680))
++	mustFluxWallet(t, SettleTavernFluxWallet(db, g.ID, room, "$far-later", 6, later, true, TavernRoleSakana))
++	assertFluxWalletBalance(t, db, 73, 294)
++	_, err = ConfirmTavernFluxOneClick(db, room, inviter, "fixture", "fixture", "fixture", "abababababababababababababababab", 73, 100, later, true, TavernRoleSakana)
++	expectFluxWalletError(t, err, ErrFluxConflict)
++	mustFluxWallet(t, RevokeTavernFluxGrant(db, g.ID, 73))
++	if _, err = GetTavernFluxActiveRoom(db, room, later+1, TavernRoleSakana); err == nil {
++		t.Fatal("revoked long-lived grant still active")
++	}
++}
++
++// TestTavernFluxIndefiniteMigration 仅迁移切换时有效的已启用权限；过期、撤销、待激活不复活。
++func TestTavernFluxIndefiniteMigration(t *testing.T) {
++	db := fluxTestDB(t)
++	cutoff := time.Now().Unix()
++	cases := []struct {
++		id, status    string
++		before, after int64
++	}{
++		{"live", TavernFluxActive, cutoff + 3600, -(cutoff + 3600)},
++		{"expired", TavernFluxActive, cutoff - 1, cutoff - 1},
++		{"revoked", TavernFluxRevoked, cutoff + 3600, cutoff + 3600},
++		{"pending", TavernFluxPending, 0, 0},
++		{"confirmed", TavernFluxConfirmed, cutoff + 3600, cutoff + 3600},
++	}
++	x20 := 7680
++	for _, c := range cases {
++		room, event := "!"+c.id+":test", "$"+c.id
++		g := TavernFluxGrant{ID: c.id, RoomID: room, Status: c.status, RoleID: TavernRoleSakana, ModelID: "fixture", PayerID: 73,
++			QuotaLimit: 50, QuotaSpent: 7, MaxOutputTokens: &x20, GrantExpiresAt: c.before, IntentExpiresAt: cutoff + 600, InviterMXID: fluxTestAlice, Subject: "fixture"}
++		if c.status == TavernFluxActive {
++			g.ActiveRoomID = &room
++			g.InviteEventID = &event
++		}
++		mustFluxWallet(t, db.Create(&g).Error)
++	}
++	mustFluxWallet(t, MigrateTavernFlux(db))
++	mustFluxWallet(t, MigrateTavernFlux(db))
++	for _, c := range cases {
++		raw, err := getTavernFluxGrant(db, c.id)
++		mustFluxWallet(t, err)
++		if raw.Status != c.status || raw.GrantExpiresAt != c.after || raw.QuotaLimit != 50 || raw.QuotaSpent != 7 || raw.PayerID != 73 || raw.OutputTokenLimit() != 7680 {
++			t.Fatalf("migration changed the wrong authorization or field: %s", c.id)
++		}
++	}
++	if _, err := GetTavernFluxActiveRoom(db, "!expired:test", cutoff+1, TavernRoleSakana); err == nil {
++		t.Fatal("expired grant revived")
++	}
++}
+--- a/model/tavern_flux_one_click_test.go
++++ b/model/tavern_flux_one_click_test.go
+@@ -38,8 +38,12 @@
+ 	mustFluxWallet(t, err)
+ 	_, err = ActivateTavernFluxIntent(db, capped.ID, limited, inviter, "$new2", 11, n, TavernRoleFlux)
+ 	mustFluxWallet(t, err)
+-	_, err = ConfirmTavernFluxOneClick(db, room, inviter, "11", "Fixture", "model", request, 11, 0, n+TavernFluxGrantTTL, true, TavernRoleFlux)
+-	expectFluxWalletError(t, err, ErrFluxInvalid)
++	// 长期授权允许同一请求在旧截止后读回，不重新激活、换付款人或重置期限。
++	replay, err = ConfirmTavernFluxOneClick(db, room, inviter, "11", "Fixture", "model", request, 11, 0, n+TavernFluxGrantTTL, true, TavernRoleFlux)
++	mustFluxWallet(t, err)
++	if replay.ID != unlimited.ID || replay.PayerID != 11 || !replay.IsIndefinite() || replay.GrantExpiresAt != -unlimited.GrantExpiresAt {
++		t.Fatal("long-lived replay renewed or replaced the existing grant")
++	}
+ 
+ 	expectFluxWalletError(t, ReserveTavernFluxWallet(db, capped.ID, limited, "$cap", "model", 51, n, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxQuota)
+ 	expectFluxWalletError(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$big", "model", TavernFluxMaxQuota+1, n, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxQuota)
+--- a/model/tavern_flux_renewal_test.go
++++ b/model/tavern_flux_renewal_test.go
+@@ -30,19 +30,20 @@
+ 	expectFluxWalletError(t, err, ErrFluxConflict)
+ 	expires, err := RenewTavernFluxGrant(db, grant, now, now)
+ 	mustFluxWallet(t, err)
+-	if expires != now+TavernFluxGrantTTL {
++	if expires != 0 {
+ 		t.Fatal("wrong renewal deadline")
+ 	}
+ 	_, err = RenewTavernFluxGrant(db, grant, now, now)
+ 	expectFluxWalletError(t, err, ErrFluxConflict)
+ 	assertFluxWalletBalance(t, db, 71, 300)
+ 	assertFluxWalletGrant(t, db, grant.ID, 12, 10)
+-	active, err := GetTavernFluxActiveRoom(db, room, now, TavernRoleFlux)
++	later := now + 2*TavernFluxGrantTTL
++	active, err := GetTavernFluxActiveRoom(db, room, later, TavernRoleFlux)
+ 	mustFluxWallet(t, err)
+-	if active.ID != grant.ID || active.ModelID != grant.ModelID || active.QuotaLimit != 200 || active.PayerID != 71 {
++	if !active.IsIndefinite() || active.GrantExpiresAt != -(now+TavernFluxGrantTTL) || active.ID != grant.ID || active.ModelID != grant.ModelID || active.QuotaLimit != 200 || active.PayerID != 71 {
+ 		t.Fatal("renewal changed original funding or created a new grant")
+ 	}
+ 	mustFluxWallet(t, RevokeTavernFluxGrant(db, grant.ID, 71))
+-	_, err = FindTavernFluxRenewal(db, room, TavernRoleFlux, oldInvite, "@fixture:example.test", "fixture", 71, expires)
++	_, err = FindTavernFluxRenewal(db, room, TavernRoleFlux, oldInvite, "@fixture:example.test", "fixture", 71, later)
+ 	expectFluxWalletError(t, err, gorm.ErrRecordNotFound)
+ }
+--- a/model/tavern_flux_role_migration_test.go
++++ b/model/tavern_flux_role_migration_test.go
+@@ -95,8 +95,12 @@
+ 	}
+ 	var copied legacyFluxGrant
+ 	mustFluxWallet(t, db.Take(&copied, "id = ?", oldID).Error)
++	if copied.GrantExpiresAt != -legacy.GrantExpiresAt {
++		t.Fatal("still-valid grant did not retain its prior cutoff for rollback")
++	}
++	copied.GrantExpiresAt = -copied.GrantExpiresAt
+ 	if !reflect.DeepEqual(copied, legacy) {
+-		t.Fatal("existing grant changed during migration")
++		t.Fatal("migration changed fields unrelated to authorization duration")
+ 	}
+ 	for _, want := range []legacyFluxInvocation{held, completed} {
+ 		var got legacyFluxInvocation
+@@ -108,7 +112,7 @@
+ 	assertFluxWalletBalance(t, db, 11, 175)
+ 	flux, err := ConfirmTavernFluxOneClick(db, room, inviter, "11", "retry label", "old-invite-model", request, 11, 90, now, false, TavernRoleFlux)
+ 	mustFluxWallet(t, err)
+-	if flux.ID != oldID || flux.ModelID != "room-snapshot" || flux.GrantExpiresAt != legacy.GrantExpiresAt {
++	if flux.ID != oldID || flux.ModelID != "room-snapshot" || flux.GrantExpiresAt != -legacy.GrantExpiresAt {
+ 		t.Fatal("old Flux retry changed")
+ 	}
+ 	sakana, err := ConfirmTavernFluxOneClick(db, room, inviter, "11", "second", "sakana-snapshot", request, 22, 65, now, true, TavernRoleSakana)

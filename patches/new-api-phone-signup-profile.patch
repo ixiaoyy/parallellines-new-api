@@ -1,0 +1,138 @@
+diff --git a/oauth/main_profile.go b/oauth/main_profile.go
+index 5d37083..bc26a4a 100644
+--- a/oauth/main_profile.go
++++ b/oauth/main_profile.go
+@@ -88,15 +88,23 @@ func parseTrustedMainProfile(body []byte, audience string) (*OAuthUser, error) {
+ 		Name          string          `json:"name"`
+ 		Email         string          `json:"email"`
+ 		EmailVerified bool            `json:"email_verified"`
++		PhoneVerified bool            `json:"pl_phone_verified"`
+ 		Role          json.RawMessage `json:"pl_role"`
+ 	}
+ 	if common.Unmarshal(body, &claims) != nil || claims.Issuer != mainProfileIssuer ||
+-		claims.Audience != audience || !claims.EmailVerified {
++		claims.Audience != audience {
++		return nil, ErrMainProfileUnverified
++	}
++	phoneOnly := claims.PhoneVerified && !claims.EmailVerified && claims.Email == ""
++	if !claims.EmailVerified && !phoneOnly {
+ 		return nil, ErrMainProfileUnverified
+ 	}
+ 	user := &OAuthUser{ProviderUserID: claims.Subject, Username: claims.Username,
+ 		DisplayName: claims.Name, Email: strings.ToLower(claims.Email),
+ 		Extra: map[string]any{"provider": "pingxingxian", "main_profile_verified": true}}
++	if phoneOnly {
++		user.Extra["main_phone_only"] = true
++	}
+ 	if MainAccountSyncEnabled() {
+ 		var role string
+ 		if common.Unmarshal(claims.Role, &role) != nil || !validMainRole(role) {
+@@ -115,12 +123,18 @@ func ValidateMainProfile(user *OAuthUser) error {
+ 		strings.TrimSpace(user.ProviderUserID) == "" || strings.TrimSpace(user.ProviderUserID) != user.ProviderUserID || len(user.ProviderUserID) > 128 ||
+ 		strings.TrimSpace(user.Username) == "" || utf8.RuneCountInString(user.Username) > model.UserNameMaxLength ||
+ 		strings.TrimSpace(user.DisplayName) == "" || utf8.RuneCountInString(user.DisplayName) > 20 ||
+-		user.Email == "" || utf8.RuneCountInString(user.Email) > 50 || user.Email != strings.TrimSpace(user.Email) {
++		utf8.RuneCountInString(user.Email) > 50 || user.Email != strings.TrimSpace(user.Email) {
+ 		return ErrMainProfileUnverified
+ 	}
+-	address, err := mail.ParseAddress(user.Email)
+-	if err != nil || address.Address != user.Email {
+-		return ErrMainProfileUnverified
++	if user.Extra["main_phone_only"] == true {
++		if user.Email != "" {
++			return ErrMainProfileUnverified
++		}
++	} else {
++		address, err := mail.ParseAddress(user.Email)
++		if err != nil || address.Address != user.Email {
++			return ErrMainProfileUnverified
++		}
+ 	}
+ 	if MainAccountSyncEnabled() {
+ 		role, ok := user.Extra["main_role"].(string)
+diff --git a/oauth/main_account.go b/oauth/main_account.go
+index 2c45f70..836cb44 100644
+--- a/oauth/main_account.go
++++ b/oauth/main_account.go
+@@ -27,8 +27,14 @@ func mainProfileCollision(tx *gorm.DB, userID int, profile *OAuthUser) error {
+ 	// 只需判断是否存在冲突；保留完整谓词和软删除范围，命中首条即可停止。
+ 	// Find 的零行是正常无冲突，不能把记录未找到升级为账号同步错误。
+ 	var collision model.User
+-	query := tx.Unscoped().Model(&model.User{}).Select("id").Where("id <> ? AND (username = ? OR LOWER(email) = ?)",
+-		userID, profile.Username, strings.ToLower(profile.Email)).Limit(1).Find(&collision)
++	lookup := tx.Unscoped().Model(&model.User{}).Select("id")
++	if profile.Extra["main_phone_only"] == true {
++		lookup = lookup.Where("id <> ? AND username = ?", userID, profile.Username)
++	} else {
++		lookup = lookup.Where("id <> ? AND (username = ? OR LOWER(email) = ?)",
++			userID, profile.Username, strings.ToLower(profile.Email))
++	}
++	query := lookup.Limit(1).Find(&collision)
+ 	if query.Error != nil {
+ 		return ErrMainAccountUnavailable
+ 	}
+@@ -107,7 +113,7 @@ func FindOrCreateMainProfileUser(db *gorm.DB, provider *GenericOAuthProvider,
+ 				if user.DisplayName != profile.DisplayName {
+ 					updates["display_name"] = profile.DisplayName
+ 				}
+-				if user.Email != profile.Email {
++				if profile.Email != "" && user.Email != profile.Email {
+ 					updates["email"] = profile.Email
+ 				}
+ 			}
+@@ -129,6 +135,11 @@ func FindOrCreateMainProfileUser(db *gorm.DB, provider *GenericOAuthProvider,
+ 		if user.InsertWithTx(tx, inviterID) != nil {
+ 			return ErrMainAccountUnavailable
+ 		}
++		if profile.Extra["main_phone_only"] == true && user.Quota != 0 {
++			if tx.Model(&user).Update("quota", 0).Error != nil {
++				return ErrMainAccountUnavailable
++			}
++		}
+ 		binding := model.UserOAuthBinding{UserId: user.Id, ProviderId: provider.GetProviderId(), ProviderUserId: profile.ProviderUserID}
+ 		if model.CreateUserOAuthBindingWithTx(tx, &binding) != nil {
+ 			return ErrMainAccountUnavailable
+diff --git a/oauth/main_phone_signup_test.go b/oauth/main_phone_signup_test.go
+new file mode 100644
+index 0000000..613a48f
+--- /dev/null
++++ b/oauth/main_phone_signup_test.go
+@@ -0,0 +1,38 @@
++package oauth
++
++import (
++	"encoding/json"
++	"testing"
++)
++
++func TestMainPhoneProfileRequiresTrustedBoolean(t *testing.T) {
++	t.Setenv("MAIN_OAUTH_ACCOUNT_SYNC_ENABLED", "true")
++	data := map[string]any{
++		"iss": mainProfileIssuer, "aud": mainProfileClient, "sub": "703",
++		"preferred_username": "phone-fixture", "name": "Phone Fixture",
++		"email_verified": false, "pl_phone_verified": true, "pl_role": "user",
++	}
++	encode := func() []byte {
++		body, err := json.Marshal(data)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return body
++	}
++	user, err := parseTrustedMainProfile(encode(), mainProfileClient)
++	if err != nil || user.Email != "" || user.Extra["main_phone_only"] != true {
++		t.Fatal("valid phone-only profile was not passed")
++	}
++	if _, err := parseTrustedMainProfile(encode(), mainChatClient); err == nil {
++		t.Fatal("wrong audience accepted")
++	}
++	data["pl_phone_verified"] = "true"
++	if _, err := parseTrustedMainProfile(encode(), mainProfileClient); err == nil {
++		t.Fatal("untrusted string flag accepted")
++	}
++	data["pl_phone_verified"] = true
++	data["email"] = "unverified@example.invalid"
++	if _, err := parseTrustedMainProfile(encode(), mainProfileClient); err == nil {
++		t.Fatal("phone flag must not verify an unrelated email")
++	}
++}

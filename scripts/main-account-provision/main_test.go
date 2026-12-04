@@ -76,6 +76,27 @@ func TestInputValidation(t *testing.T) {
 	}
 }
 
+func TestPhoneProjectionsMayShareNoEmailButNotSubjectOrUsername(t *testing.T) {
+	db := fixture(t)
+	one, err := readProfile(strings.NewReader(`{"subject":"31","username":"PhoneOne","email":null}`))
+	if err != nil || one.Email != "" {
+		t.Fatalf("valid phone profile rejected: %v", err)
+	}
+	expect(t, db, one, true, "created")
+	expect(t, db, one, true, "present")
+	expect(t, db, profile{Subject: "32", Username: "PhoneTwo"}, true, "created")
+	expect(t, db, profile{Subject: "33", Username: "PhoneOne"}, true, "conflict")
+	countUsers(t, db, 2)
+	for _, bad := range []string{
+		`{"subject":"31","username":"PhoneOne"}`,
+		`{"subject":"31","username":"PhoneOne","email":""}`,
+	} {
+		if _, err := readProfile(strings.NewReader(bad)); err != errInput {
+			t.Fatal("missing or malformed email accepted")
+		}
+	}
+}
+
 func TestPreviewCreateAndExistingImmutable(t *testing.T) {
 	db := fixture(t)
 	p := profile{Subject: "17", Username: "Example", Email: "example@sample.invalid"}

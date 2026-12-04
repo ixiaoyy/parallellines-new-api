@@ -73,17 +73,22 @@ func readProfile(r io.Reader) (profile, error) {
 			return p, errInput
 		}
 		seen[key] = true
-		var value string
-		if d.Decode(&value) != nil {
+		var value *string
+		if d.Decode(&value) != nil || (value == nil && key != "email") {
 			return p, errInput
 		}
 		switch key {
 		case "subject":
-			p.Subject = value
+			p.Subject = *value
 		case "username":
-			p.Username = value
+			p.Username = *value
 		case "email":
-			p.Email = strings.ToLower(value)
+			if value != nil {
+				if !textField(*value, 50) {
+					return p, errInput
+				}
+				p.Email = strings.ToLower(*value)
+			}
 		default:
 			return p, errInput
 		}
@@ -93,12 +98,14 @@ func readProfile(r io.Reader) (profile, error) {
 	}
 	var extra json.RawMessage
 	if d.Decode(&extra) != io.EOF || !subjectPattern.MatchString(p.Subject) ||
-		!textField(p.Username, model.UserNameMaxLength) || !textField(p.Email, 50) {
+		!textField(p.Username, model.UserNameMaxLength) || !seen["email"] {
 		return p, errInput
 	}
-	addr, err := mail.ParseAddress(p.Email)
-	if err != nil || addr.Address != p.Email {
-		return p, errInput
+	if p.Email != "" {
+		addr, err := mail.ParseAddress(p.Email)
+		if err != nil || addr.Address != p.Email {
+			return p, errInput
+		}
 	}
 	return p, nil
 }
@@ -188,9 +195,15 @@ func provision(db *gorm.DB, p profile, apply bool) (result, error) {
 			return nil
 		}
 		var count int64
-		if err := tx.Unscoped().Model(&model.User{}).
-			Where("LOWER(username) = ? OR LOWER(email) = ?", strings.ToLower(p.Username), p.Email).
-			Count(&count).Error; err != nil {
+		conflicts := tx.Unscoped().Model(&model.User{})
+		if p.Email == "" {
+			conflicts = conflicts.Where("LOWER(username) = ?", strings.ToLower(p.Username))
+		} else {
+			conflicts = conflicts.Where(
+				"LOWER(username) = ? OR LOWER(email) = ?", strings.ToLower(p.Username), p.Email,
+			)
+		}
+		if err := conflicts.Count(&count).Error; err != nil {
 			return errDB
 		}
 		if count > 0 {

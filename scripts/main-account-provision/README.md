@@ -8,6 +8,8 @@ The calling worker owns authentication, activation checks, and safe retry schedu
 
 The command accepts one JSON object on stdin: `subject` (the canonical, stable
 Main ID as a string), `username` and `email` (current verified Main profile).
+`email` may be explicitly null for an active, phone-verified Main account.
+Empty or omitted email is rejected; a null email is never an identity match key.
 The profile travels only over private stdin, never args or stdout. Supply
 `--apply` to create a missing account, or omit it for the read-only comparison.
 Successful stdout is a single JSON object, e.g. `{"status":"missing"}`.

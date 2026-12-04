@@ -1,0 +1,288 @@
+diff --git a/controller/tavern_flux_renewal_test.go b/controller/tavern_flux_renewal_test.go
+new file mode 100644
+index 0000000..bc38fc7
+--- /dev/null
++++ b/controller/tavern_flux_renewal_test.go
+@@ -0,0 +1,89 @@
++package controller
++
++import (
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/gin-gonic/gin"
++	"github.com/glebarez/sqlite"
++	"gorm.io/gorm"
++)
++
++func TestTavernFluxRenewalHTTP(t *testing.T) {
++	t.Setenv("TAVERN_FLUX_ENABLED", "true")
++	t.Setenv("TAVERN_FLUX_ISSUER_BEARER", strings.Repeat("i", 40))
++	t.Setenv("TAVERN_FLUX_BOT_BEARER", strings.Repeat("b", 40))
++	t.Setenv("TAVERN_FLUX_MODEL_ID", "fixture")
++	old := model.DB
++	db, err := gorm.Open(sqlite.Open("file:flux-renewal-http?mode=memory&cache=shared"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn, err := db.DB()
++	if err != nil {
++		t.Fatal(err)
++	}
++	model.DB = db
++	t.Cleanup(func() { model.DB = old; _ = conn.Close() })
++	if err := db.AutoMigrate(&model.User{}, &model.CustomOAuthProvider{}, &model.UserOAuthBinding{}, &model.Channel{}, &model.Ability{}); err != nil {
++		t.Fatal(err)
++	}
++	if err := model.MigrateTavernFlux(db); err != nil {
++		t.Fatal(err)
++	}
++	const room = "!renew:matrix.pingxingxian.space"
++	expires := fluxNow() - 1
++	roomKey, invite := room, "$renew"
++	for _, row := range []any{
++		&model.CustomOAuthProvider{Id: 1, Name: "fixture", Slug: "pingxingxian", Enabled: true, UserIdField: "sub", UserInfoEndpoint: model.OAuthRelayUserInfoURL},
++		&model.User{Id: 501, Username: "owner", AffCode: "owner", Status: common.UserStatusEnabled, Quota: 100},
++		&model.User{Id: 503, Username: "other", AffCode: "other", Status: common.UserStatusEnabled, Quota: 100},
++		&model.UserOAuthBinding{UserId: 501, ProviderId: 1, ProviderUserId: "501"},
++		&model.UserOAuthBinding{UserId: 503, ProviderId: 1, ProviderUserId: "503"},
++		&model.TavernFluxGrant{ID: "same-grant", RoomID: room, ActiveRoomID: &roomKey, InviteEventID: &invite, RoleID: model.TavernRoleFlux,
++			InviterMXID: "@pl_501:matrix.pingxingxian.space", Subject: "501", Status: model.TavernFluxActive,
++			PayerID: 501, ModelID: "fixture", GrantExpiresAt: expires, QuotaLimit: 50, QuotaSpent: 12},
++	} {
++		if err := db.Create(row).Error; err != nil {
++			t.Fatal(err)
++		}
++	}
++	router := gin.New()
++	router.POST("/renew", TavernFluxServiceAuth(true), RenewTavernFluxRoom)
++	router.POST("/model-options", TavernFluxServiceAuth(true), TavernFluxModelOptions)
++	call := func(path, token, body string, want int) string {
++		t.Helper()
++		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
++		r.Header.Set("Authorization", "Bearer "+token)
++		r.Header.Set("Content-Type", "application/json")
++		w := httptest.NewRecorder()
++		router.ServeHTTP(w, r)
++		if w.Code != want {
++			t.Fatalf("%s got %d want %d: %s", path, w.Code, want, w.Body.String())
++		}
++		return w.Body.String()
++	}
++	issuer := strings.Repeat("i", 40)
++	base := `{"room_id":"` + room + `","subject":"501","inviter_mxid":"@pl_501:matrix.pingxingxian.space"`
++	proof := base + `,"invite_event_id":"$renew"`
++	renew := proof + fmt.Sprintf(`,"expected_expires_at":%d}`, expires)
++	if old := call("/model-options", issuer, base+"}", 200); strings.Contains(old, "renewable_expires_at") {
++		t.Fatal("legacy request exposed renewal metadata")
++	}
++	if options := call("/model-options", issuer, proof+"}", 200); !strings.Contains(options, fmt.Sprintf(`"renewable_expires_at":%d`, expires)) {
++		t.Fatal("original payer did not receive the renewal option")
++	}
++	call("/renew", issuer, strings.ReplaceAll(renew, "501", "503"), 403)
++	call("/renew", strings.Repeat("b", 40), renew, 401)
++	call("/renew", issuer, renew, 200)
++	call("/renew", issuer, renew, 403)
++	var wallet model.User
++	if err := db.First(&wallet, 501).Error; err != nil || wallet.Quota != 100 {
++		t.Fatal("renewal charged the wallet")
++	}
++}
+diff --git a/controller/tavern_flux_room_model.go b/controller/tavern_flux_room_model.go
+index 9be8f53..e3ee104 100644
+--- a/controller/tavern_flux_room_model.go
++++ b/controller/tavern_flux_room_model.go
+@@ -88,7 +88,11 @@ func fluxActiveRoomForPayer(c *gin.Context, identity *fluxRoomIdentity, payer *m
+ // TavernFluxModelOptions 返回发起人可选的已定价模型；活动房仅原授权付款人可读取、管理。
+ func TavernFluxModelOptions(c *gin.Context) {
+ 	identity := &fluxRoomIdentity{}
+-	if !decodeExactFluxFields(c, identity.fields(), "role_id") || !identity.valid() {
++	var invite *string
++	fields := identity.fields()
++	fields["invite_event_id"] = &invite
++	if !decodeExactFluxFields(c, fields, "role_id", "invite_event_id") || !identity.valid() ||
++		(invite != nil && !fluxEventID.MatchString(*invite)) {
+ 		fluxError(c, http.StatusBadRequest, "flux_invalid_invite")
+ 		return
+ 	}
+@@ -121,7 +125,56 @@ func TavernFluxModelOptions(c *gin.Context) {
+ 	if grant != nil {
+ 		selected = grant.ModelID
+ 	}
+-	fluxResult(c, http.StatusOK, gin.H{"options": options, "selected_model_id": selected, "can_edit": grant != nil})
++	result := gin.H{"options": options, "selected_model_id": selected, "can_edit": grant != nil}
++	if grant == nil && invite != nil {
++		renewal, err := model.FindTavernFluxRenewal(model.DB.WithContext(c.Request.Context()), *identity.room, role, *invite, *identity.inviter, *identity.subject, payer.Id, fluxNow())
++		if err == nil {
++			result["renewable_expires_at"] = renewal.GrantExpiresAt
++		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
++			fluxStoreError(c, err)
++			return
++		}
++	}
++	fluxResult(c, http.StatusOK, result)
++}
++
++// Renew only after an explicit owner's request. The authenticated homeserver
++// attests the current native invitation; the gateway verifies the old payer.
++func RenewTavernFluxRoom(c *gin.Context) {
++	identity := &fluxRoomIdentity{}
++	var invite *string
++	var expected *int64
++	fields := identity.fields()
++	fields["invite_event_id"], fields["expected_expires_at"] = &invite, &expected
++	if !decodeExactFluxFields(c, fields, "role_id") || !identity.valid() ||
++		invite == nil || !fluxEventID.MatchString(*invite) || expected == nil || *expected <= 0 {
++		fluxError(c, http.StatusBadRequest, "flux_invalid_invite")
++		return
++	}
++	role, ok := fluxIssuerRole(c, identity.role)
++	if !ok {
++		return
++	}
++	payer := fluxLookupPayer(c, *identity.subject)
++	if payer == nil {
++		return
++	}
++	db := model.DB.WithContext(c.Request.Context())
++	now := fluxNow()
++	grant, err := model.FindTavernFluxRenewal(db, *identity.room, role, *invite, *identity.inviter, *identity.subject, payer.Id, now)
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		err = model.ErrFluxForbidden
++	}
++	if err != nil {
++		fluxStoreError(c, err)
++		return
++	}
++	expires, err := model.RenewTavernFluxGrant(db, grant, *expected, now)
++	if err != nil {
++		fluxStoreError(c, err)
++		return
++	}
++	fluxResult(c, http.StatusOK, gin.H{"expires_at": expires})
+ }
+ 
+ // SetTavernFluxModel 比较旧选择再更新，不把请求变成新邀请，也不重置额度或过期时间。
+diff --git a/model/tavern_flux_renewal_test.go b/model/tavern_flux_renewal_test.go
+new file mode 100644
+index 0000000..706dd31
+--- /dev/null
++++ b/model/tavern_flux_renewal_test.go
+@@ -0,0 +1,48 @@
++package model
++
++import (
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"gorm.io/gorm"
++)
++
++func TestTavernFluxRenewalOriginalPayerAndInvite(t *testing.T) {
++	db := newFluxWalletTestDB(t)
++	const now = fluxWalletTestNow
++	room, oldInvite := "!renew:example.test", "$original"
++	createFluxWalletUser(t, db, 71, 300, common.UserStatusEnabled)
++	createFluxWalletGrant(t, db, "old-grant", room, 71, 200)
++	mustFluxWallet(t, db.Model(&TavernFluxGrant{}).Where("id = ?", "old-grant").Updates(map[string]any{
++		"invite_event_id": oldInvite, "grant_expires_at": now, "quota_spent": 10, "quota_reserved": 12,
++	}).Error)
++	_, err := FindTavernFluxRenewal(db, room, TavernRoleFlux, oldInvite, "@other:example.test", "fixture", 71, now)
++	expectFluxWalletError(t, err, gorm.ErrRecordNotFound)
++	_, err = FindTavernFluxRenewal(db, room, TavernRoleFlux, "$wrong-invite", "@fixture:example.test", "fixture", 71, now)
++	expectFluxWalletError(t, err, gorm.ErrRecordNotFound)
++	_, err = FindTavernFluxRenewal(db, room, TavernRoleFlux, oldInvite, "@fixture:example.test", "fixture", 72, now)
++	expectFluxWalletError(t, err, gorm.ErrRecordNotFound)
++	_, err = FindTavernFluxRenewal(db, room, TavernRoleSakana, oldInvite, "@fixture:example.test", "fixture", 71, now)
++	expectFluxWalletError(t, err, gorm.ErrRecordNotFound)
++	grant, err := FindTavernFluxRenewal(db, room, TavernRoleFlux, oldInvite, "@fixture:example.test", "fixture", 71, now)
++	mustFluxWallet(t, err)
++	_, err = RenewTavernFluxGrant(db, grant, now-1, now)
++	expectFluxWalletError(t, err, ErrFluxConflict)
++	expires, err := RenewTavernFluxGrant(db, grant, now, now)
++	mustFluxWallet(t, err)
++	if expires != now+TavernFluxGrantTTL {
++		t.Fatal("wrong renewal deadline")
++	}
++	_, err = RenewTavernFluxGrant(db, grant, now, now)
++	expectFluxWalletError(t, err, ErrFluxConflict)
++	assertFluxWalletBalance(t, db, 71, 300)
++	assertFluxWalletGrant(t, db, grant.ID, 12, 10)
++	active, err := GetTavernFluxActiveRoom(db, room, now, TavernRoleFlux)
++	mustFluxWallet(t, err)
++	if active.ID != grant.ID || active.ModelID != grant.ModelID || active.QuotaLimit != 200 || active.PayerID != 71 {
++		t.Fatal("renewal changed original funding or created a new grant")
++	}
++	mustFluxWallet(t, RevokeTavernFluxGrant(db, grant.ID, 71))
++	_, err = FindTavernFluxRenewal(db, room, TavernRoleFlux, oldInvite, "@fixture:example.test", "fixture", 71, expires)
++	expectFluxWalletError(t, err, gorm.ErrRecordNotFound)
++}
+diff --git a/model/tavern_flux_room_model.go b/model/tavern_flux_room_model.go
+index 613d4e3..efe2fff 100644
+--- a/model/tavern_flux_room_model.go
++++ b/model/tavern_flux_room_model.go
+@@ -9,6 +9,47 @@ import (
+ 	"gorm.io/gorm/clause"
+ )
+ 
++// Load the expired grant linked to the current native invitation. Revoked
++// grants cannot be renewed. Only the original wallet and Matrix identity match.
++func FindTavernFluxRenewal(db *gorm.DB, room, role, invite, inviter, subject string, payerID int, now int64) (*TavernFluxGrant, error) {
++	if !ValidTavernRoleID(role) || invite == "" || inviter == "" || subject == "" || payerID <= 0 {
++		return nil, ErrFluxForbidden
++	}
++	var grant TavernFluxGrant
++	err := db.Where("room_id = ? AND role_id = ? AND invite_event_id = ? AND payer_id = ? AND grant_expires_at > 0 AND grant_expires_at <= ?", room, role, invite, payerID, now).
++		Where(&TavernFluxGrant{InviterMXID: inviter, Subject: subject}).
++		Where("(status = ? AND active_room_id = ?) OR (status = ? AND active_room_id IS NULL)", TavernFluxActive, room, TavernFluxExpired).
++		Take(&grant).Error
++	if err != nil {
++		return nil, err
++	}
++	if !grant.validAuthorizedLimit() {
++		return nil, ErrFluxForbidden
++	}
++	return &grant, nil
++}
++
++// Extend the same grant exactly once for this expiry. Do not reset spent or
++// reserved quota, move the payer, change the model, or reissue a Matrix invite.
++func RenewTavernFluxGrant(db *gorm.DB, grant *TavernFluxGrant, expected, now int64) (int64, error) {
++	if grant.InviteEventID == nil || expected <= 0 || expected > now || grant.GrantExpiresAt != expected {
++		return 0, ErrFluxConflict
++	}
++	expires := now + TavernFluxGrantTTL
++	result := db.Model(&TavernFluxGrant{}).
++		Where("id = ? AND room_id = ? AND role_id = ? AND invite_event_id = ? AND payer_id = ? AND grant_expires_at = ?", grant.ID, grant.RoomID, grant.RoleID, *grant.InviteEventID, grant.PayerID, expected).
++		Where(&TavernFluxGrant{InviterMXID: grant.InviterMXID, Subject: grant.Subject}).
++		Where("(status = ? AND active_room_id = ?) OR (status = ? AND active_room_id IS NULL)", TavernFluxActive, grant.RoomID, TavernFluxExpired).
++		Updates(map[string]any{"active_room_id": grant.RoomID, "status": TavernFluxActive, "grant_expires_at": expires})
++	if errors.Is(result.Error, gorm.ErrDuplicatedKey) || (result.Error == nil && result.RowsAffected != 1) {
++		return 0, ErrFluxConflict
++	}
++	if result.Error != nil {
++		return 0, result.Error
++	}
++	return expires, nil
++}
++
+ // SetTavernFluxRoomModel 只更新同一活动授权的型号。调用方须先核实新型号及付款人渠道；
+ // expected 是操作者看到的旧型号，所有其他授权和费用字段保持不变。
+ func SetTavernFluxRoomModel(db *gorm.DB, grant *TavernFluxGrant, expected, next, payerGroup string, channelID int, now int64) error {
+diff --git a/router/tavern-flux-router.go b/router/tavern-flux-router.go
+index 97c607f..b9ed8ea 100644
+--- a/router/tavern-flux-router.go
++++ b/router/tavern-flux-router.go
+@@ -15,6 +15,7 @@ func setTavernFluxAPIRouter(api *gin.RouterGroup) {
+ 	issuer.POST("/model-options", controller.TavernFluxModelOptions)
+ 	issuer.POST("/set-model", controller.SetTavernFluxModel)
+ 	issuer.POST("/output-limit", controller.TavernFluxOutputLimit)
++	issuer.POST("/renew", controller.RenewTavernFluxRoom)
+ 	issuer.GET("/:id", controller.GetTavernFluxIntent)
+ 	issuer.POST("/:id/activate", controller.ActivateTavernFluxIntent)
+ 	owner := flux.Group("", middleware.UserAuth())

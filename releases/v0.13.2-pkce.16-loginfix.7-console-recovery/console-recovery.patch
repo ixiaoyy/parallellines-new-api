@@ -1,0 +1,88 @@
+--- a/web/src/components/auth/MainUnifiedBoundary.jsx
++++ b/web/src/components/auth/MainUnifiedBoundary.jsx
+@@ -4,6 +4,7 @@
+ import { StatusContext } from '../../context/Status';
+ import { UserContext } from '../../context/User';
+ import { API } from '../../helpers/api';
++import { MAIN_SESSION_RECHECK_EVENT } from '../../helpers/utils';
+ import {
+   MAIN_ORIGIN,
+   clearUnifiedPrivateCache,
+@@ -37,6 +38,8 @@
+   const privatePage =
+     location.pathname.startsWith('/console') ||
+     location.pathname === '/chat2link';
++  const privatePageRef = useRef(privatePage);
++  privatePageRef.current = privatePage;
+ 
+   // 只有用户点击才发起授权；失败留在原页，允许用户再次尝试。
+   const recoverLogin = async () => {
+@@ -178,6 +181,13 @@
+         },
+         MAIN_ORIGIN,
+       );
++    // 受保护页面的 401 先复核当前会话；迟到的旧请求不能清掉新身份。
++    const recheckAfterUnauthorized = (event) => {
++      if (!privatePageRef.current) return;
++      event.preventDefault();
++      refresh();
++    };
++    window.addEventListener(MAIN_SESSION_RECHECK_EVENT, recheckAfterUnauthorized);
+     window.addEventListener('message', accept);
+     window.addEventListener('focus', refresh);
+     const timer = window.setInterval(refresh, 30000);
+@@ -188,6 +198,7 @@
+     return () => {
+       closed = true;
+       sequence++;
++      window.removeEventListener(MAIN_SESSION_RECHECK_EVENT, recheckAfterUnauthorized);
+       window.removeEventListener('message', accept);
+       window.removeEventListener('focus', refresh);
+       window.clearInterval(timer);
+--- a/web/src/helpers/utils.jsx
++++ b/web/src/helpers/utils.jsx
+@@ -121,6 +121,14 @@
+   // showNoticeOptions.transition = 'flip';
+ }
+ 
++export const MAIN_SESSION_RECHECK_EVENT = 'new-api:main-session-recheck';
++
++// 只有启用且挂载在私有页的统一登录边界接管时，才跳过旧的 401 退出导航。
++export function requestMainSessionRecheck(error) {
++  if (error.response?.status !== 401 || error.config?.skipErrorHandler) return false;
++  return !window.dispatchEvent(new Event(MAIN_SESSION_RECHECK_EVENT, { cancelable: true }));
++}
++
+ export function showError(error) {
+   // 只翻译展示文案，保留既有 HTTP 状态处理、退出跳转与原始错误日志。
+   console.error(error);
+@@ -128,6 +136,7 @@
+     if (error.name === 'AxiosError') {
+       switch (error.response.status) {
+         case 401:
++          if (requestMainSessionRecheck(error)) break;
+           // 清除用户状态
+           localStorage.removeItem('user');
+           // toast.error('错误：未登录或登录已过期，请重新登录！', showErrorOptions);
+--- a/web/src/helpers/api.js
++++ b/web/src/helpers/api.js
+@@ -20,6 +20,7 @@
+ import {
+   getUserIdFromLocalStorage,
+   showError,
++  requestMainSessionRecheck,
+   formatMessageForAPI,
+   isValidMessage,
+ } from './utils';
+@@ -92,6 +93,11 @@
+   });
+ 
+   patchAPIInstance(API);
++  // 回调、恢复和换号均会重建请求实例；只为它接统一会话复核，不改变旧模式的错误处理。
++  API.interceptors.response.use(undefined, (error) => {
++    requestMainSessionRecheck(error);
++    return Promise.reject(error);
++  });
+ }
+ 
+ API.interceptors.response.use(

@@ -1,0 +1,51 @@
+--- a/controller/tavern_flux_native_test.go
++++ b/controller/tavern_flux_native_test.go
+@@ -284,13 +284,18 @@
+ 	editBody := scope + `,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.1-terra"}`
+ 	var upstreamModels []string
+ 	var upstreamLimits []int
++	var upstreamEfforts []*string
+ 	var upstreamCode = http.StatusOK
+ 	fluxNativeHTTP = &http.Client{Transport: fluxFixtureTransport(func(req *http.Request) (*http.Response, error) {
+-		var msg fluxModelInput
++		var msg struct {
++			fluxModelInput
++			Effort *string `json:"reasoning_effort"`
++		}
+ 		if err := json.NewDecoder(req.Body).Decode(&msg); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 		upstreamModels = append(upstreamModels, msg.Model)
++		upstreamEfforts = append(upstreamEfforts, msg.Effort)
+ 		limit := msg.MaxTokens
+ 		if msg.MaxCompletionTokens != nil {
+ 			limit = msg.MaxCompletionTokens
+@@ -421,7 +426,27 @@
+ 	if payerQuota(501) != 940 || payerQuota(503) != 970 || payerQuota(502) != 1000 {
+ 		t.Fatal("same event crossed role or wallet accounting")
+ 	}
+-	admin("/set-model", sakanaScope+`,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.2-sol"}`, http.StatusOK)
++	admin("/set-model", sakanaScope+`,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.2-sol","expected_reasoning_effort":"","reasoning_effort":"none"}`, http.StatusBadRequest)
++	admin("/set-model", sakanaScope+`,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.2-sol","expected_reasoning_effort":"","reasoning_effort":"high"}`, http.StatusOK)
++	if body := admin("/model-options", sakanaScope+"}", http.StatusOK); !strings.Contains(body, `"reasoning_effort":"high"`) {
++		t.Fatal(body)
++	}
++	admin("/set-model", sakanaScope+`,"expected_model_id":"gpt-6.2-sol","model_id":"gpt-6.2-sol","expected_reasoning_effort":"","reasoning_effort":"low"}`, http.StatusConflict)
++	bot = sakanaBot
++	upstreamCode = http.StatusTooManyRequests
++	call("$explicit-effort", input, http.StatusBadGateway)
++	if last := upstreamEfforts[len(upstreamEfforts)-1]; last == nil || *last != "high" {
++		t.Fatal("explicit room effort did not reach upstream")
++	}
++	admin("/set-model", sakanaScope+`,"expected_model_id":"gpt-6.2-sol","model_id":"gpt-6.2-sol","expected_reasoning_effort":"high","reasoning_effort":""}`, http.StatusOK)
++	if body := admin("/model-options", sakanaScope+"}", http.StatusOK); strings.Contains(body, "reasoning_effort") {
++		t.Fatal(body)
++	}
++	call("$default-effort", input, http.StatusBadGateway)
++	if upstreamEfforts[len(upstreamEfforts)-1] != nil || payerQuota(503) != 970 {
++		t.Fatal("default effort must be omitted; rejected upstream must not charge")
++	}
++	upstreamCode = http.StatusOK
+ 	if flux := admin("/model-options", scope+"}", http.StatusOK); !strings.Contains(flux, `"selected_model_id":"gpt-6.1-terra"`) {
+ 		t.Fatal(flux)
+ 	}

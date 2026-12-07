@@ -1,0 +1,105 @@
+--- a/router/oauth_relay_integration_test.go
++++ b/router/oauth_relay_integration_test.go
+@@ -79,11 +79,11 @@
+ 		}
+ 	}
+ 	upstream := "https://synthetic-upstream.test"
+-	channel := model.Channel{Id: 701, Type: constant.ChannelTypeOpenAI, Name: "synthetic-only", Key: "synthetic-channel-key", Status: common.ChannelStatusEnabled, BaseURL: &upstream, Models: model.OAuthRelayModelLimits, Group: "default,fixture-group"}
++	channel := model.Channel{Id: 701, Type: constant.ChannelTypeOpenAI, Name: "synthetic-only", Key: "synthetic-channel-key", Status: common.ChannelStatusEnabled, BaseURL: &upstream, Models: model.OAuthRelayModelLimits + ",gpt-6.2-sol,gpt-6.2-astra", Group: "default,fixture-group"}
+ 	if err := model.DB.Create(&channel).Error; err != nil {
+ 		t.Fatal(err)
+ 	}
+-	for _, name := range append(strings.Split(model.OAuthRelayModelLimits, ","), "unapproved-model") {
++	for _, name := range append(strings.Split(model.OAuthRelayModelLimits, ","), "gpt-6.2-sol", "gpt-6.2-astra", "unapproved-model") {
+ 		if err := model.DB.Create(&model.Ability{Group: "default", Model: name, ChannelId: channel.Id, Enabled: true}).Error; err != nil {
+ 			t.Fatal(err)
+ 		}
+@@ -96,7 +96,7 @@
+ 			t.Fatal(err)
+ 		}
+ 	}
+-	if err := ratio_setting.UpdateModelPriceByJSONString(`{"gpt-6-luna":0.001,"gpt-6.1-terra":0.001,"gpt-6.1-sol":0.001}`); err != nil {
++	if err := ratio_setting.UpdateModelPriceByJSONString(`{"gpt-6-luna":0.001,"gpt-6.1-terra":0.001,"gpt-6.1-sol":0.001,"gpt-6.2-sol":0.002,"gpt-6.2-astra":0.008}`); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	userinfoCalls, forbiddenCalls := 0, 0
+@@ -180,7 +180,7 @@
+ 			sub string
+ 			ids []string
+ 		}{
+-			{"fixture-zero", strings.Split(model.OAuthRelayModelLimits, ",")},
++			{"fixture-zero", []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"}},
+ 			{"fixture-other", []string{"gpt-6.1-terra"}},
+ 		} {
+ 			res := request("GET", "/oauth-relay/v1/models", tc.sub, "")
+@@ -219,6 +219,8 @@
+ 		for _, tc := range []struct{ path, body string }{
+ 			{"/chat/completions", `{"model":"gpt-6-luna","messages":[{"role":"user","content":"synthetic"}]}`},
+ 			{"/responses", `{"model":"gpt-6-luna","input":"synthetic"}`},
++			{"/responses", `{"model":"gpt-6.2-astra","input":"synthetic"}`},
++			{"/responses", `{"model":"gpt-6.2-sol","input":"synthetic"}`},
+ 		} {
+ 			res := request("POST", "/oauth-relay/v1"+tc.path, "fixture-zero", tc.body)
+ 			if res.Code != 403 || !strings.Contains(res.Body.String(), "insufficient_user_quota") {
+@@ -282,7 +284,7 @@
+ 		})
+ 		for i := 0; i < 2; i++ {
+ 			res := request("GET", "/oauth-relay/v1/models", "fixture-new", "")
+-			if res.Code != 200 || !strings.Contains(res.Body.String(), "gpt-6-luna") || !strings.Contains(res.Body.String(), "gpt-6.1-sol") {
++			if res.Code != 200 || !strings.Contains(res.Body.String(), "gpt-6-luna") || !strings.Contains(res.Body.String(), "gpt-6.2-sol") {
+ 				t.Fatal("new user cannot discover native group models")
+ 			}
+ 		}
+--- a/controller/tavern_flux_native_test.go
++++ b/controller/tavern_flux_native_test.go
+@@ -232,13 +232,13 @@
+ 
+ 	// 用现有 SQLite 钱包和模拟供应商验证切换中的模型、报价和实扣均取同一快照。
+ 	t.Setenv("TAVERN_FLUX_MODEL_ID", "gpt-6-luna")
+-	if err := ratio_setting.UpdateModelPriceByJSONString(`{"fixture-model":0.00002,"gpt-6-luna":0.00002,"gpt-6.1-terra":0.00004,"gpt-6.1-sol":0.00006}`); err != nil {
+-		t.Fatal(err)
+-	}
+-	if err := db.Model(&model.Channel{}).Where("id = ?", 701).Update("models", "fixture-model,gpt-6-luna,gpt-6.1-terra,gpt-6.1-sol").Error; err != nil {
+-		t.Fatal(err)
+-	}
+-	for _, id := range []string{"gpt-6-luna", "gpt-6.1-terra"} {
++	if err := ratio_setting.UpdateModelPriceByJSONString(`{"fixture-model":0.00002,"gpt-6-luna":0.00002,"gpt-6.1-terra":0.00004,"gpt-6.1-sol":0.00006,"gpt-6.2-sol":0.00007,"gpt-6.2-astra":0.00008}`); err != nil {
++		t.Fatal(err)
++	}
++	if err := db.Model(&model.Channel{}).Where("id = ?", 701).Update("models", "fixture-model,gpt-6-luna,gpt-6.1-terra,gpt-6.1-sol,gpt-6.2-sol,gpt-6.2-astra").Error; err != nil {
++		t.Fatal(err)
++	}
++	for _, id := range []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"} {
+ 		if err := db.Create(&model.Ability{Group: "default", Model: id, ChannelId: 701, Enabled: true}).Error; err != nil {
+ 			t.Fatal(err)
+ 		}
+@@ -259,7 +259,7 @@
+ 	scope := `{"room_id":"!flux-switch:matrix.pingxingxian.space","inviter_mxid":"@pl_501:matrix.pingxingxian.space","subject":"501"`
+ 	empty := admin("/model-options", scope+"}", http.StatusOK)
+ 	if !strings.Contains(empty, `"selected_model_id":"gpt-6-luna"`) || !strings.Contains(empty, `"can_edit":false`) ||
+-		!strings.Contains(empty, `"gpt-6.1-terra"`) || strings.Contains(empty, "gpt-6.1-sol") {
++		!strings.Contains(empty, `"gpt-6.1-terra"`) || !strings.Contains(empty, "GPT-6.2 Sol") || !strings.Contains(empty, "GPT-6.2 Astra") || strings.Contains(empty, "gpt-6.1-sol") {
+ 		t.Fatal("invalid pre-invite options", empty)
+ 	}
+ 	invite := scope + `,"room_label":"switch","limit_usd_micros":0,"request_id":"11111111111111111111111111111111"`
+@@ -421,7 +421,7 @@
+ 	if payerQuota(501) != 940 || payerQuota(503) != 970 || payerQuota(502) != 1000 {
+ 		t.Fatal("same event crossed role or wallet accounting")
+ 	}
+-	admin("/set-model", sakanaScope+`,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.1-terra"}`, http.StatusOK)
++	admin("/set-model", sakanaScope+`,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.2-sol"}`, http.StatusOK)
+ 	if flux := admin("/model-options", scope+"}", http.StatusOK); !strings.Contains(flux, `"selected_model_id":"gpt-6.1-terra"`) {
+ 		t.Fatal(flux)
+ 	}
+--- a/service/openai_standard_billing_test.go
++++ b/service/openai_standard_billing_test.go
+@@ -39,6 +39,9 @@
+ 		{"gpt-6.1-terra", 2000, 500, 1000, 0, 1000, 3388},
+ 		{"gpt-6.1-terra", 4000, 500, 1000, 1000, 1000, 5138},
+ 		{"gpt-6.1-terra", 300000, 100000, 0, 0, 1000, 208750},
++		{"gpt-6.2-sol", 4000, 500, 1000, 1000, 1000, 10275},
++		{"gpt-6.2-astra", 4000, 500, 1000, 1000, 1000, 41100},
++		{"gpt-6.2-astra", 300000, 100000, 0, 0, 1000, 1670000},
+ 		{"gpt-6.1-sol", 2000, 0, 0, 0, 1000, 7000},
+ 		{"gpt-6.1-sol", 2000, 1000, 0, 0, 1000, 6050},
+ 		{"gpt-6.1-sol", 2000, 500, 1000, 0, 1000, 6775},

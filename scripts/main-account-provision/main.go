@@ -4,11 +4,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/mail"
 	"net/url"
 	"os"
@@ -23,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -31,16 +34,20 @@ import (
 )
 
 const providerID = 1
-const inputLimit = 1024
+
+// 私有 JSON 支持 32/80/254 字符的完整资料，包括 Unicode 转义。
+const inputLimit = 8192
 
 type profile struct {
-	Subject  string `json:"subject"`
-	Username string `json:"username"`
-	Email    string `json:"email"`
+	Subject     string `json:"subject"`
+	Username    string `json:"username"`
+	Email       string `json:"email"`
+	DisplayName string `json:"display_name,omitempty"`
 }
 
 type result struct {
 	Status string `json:"status"`
+	userID int
 }
 
 var subjectPattern = regexp.MustCompile(`^[1-9][0-9]{0,31}$`)
@@ -73,17 +80,27 @@ func readProfile(r io.Reader) (profile, error) {
 			return p, errInput
 		}
 		seen[key] = true
-		var value string
-		if d.Decode(&value) != nil {
+		var value *string
+		if d.Decode(&value) != nil || (value == nil && key != "email") {
 			return p, errInput
 		}
 		switch key {
 		case "subject":
-			p.Subject = value
+			p.Subject = *value
 		case "username":
-			p.Username = value
+			p.Username = *value
+		case "display_name":
+			if !textField(*value, 80) {
+				return p, errInput
+			}
+			p.DisplayName = *value
 		case "email":
-			p.Email = strings.ToLower(value)
+			if value != nil {
+				if !textField(*value, 254) {
+					return p, errInput
+				}
+				p.Email = strings.ToLower(*value)
+			}
 		default:
 			return p, errInput
 		}
@@ -93,12 +110,14 @@ func readProfile(r io.Reader) (profile, error) {
 	}
 	var extra json.RawMessage
 	if d.Decode(&extra) != io.EOF || !subjectPattern.MatchString(p.Subject) ||
-		!textField(p.Username, model.UserNameMaxLength) || !textField(p.Email, 50) {
+		!textField(p.Username, 32) || !seen["email"] {
 		return p, errInput
 	}
-	addr, err := mail.ParseAddress(p.Email)
-	if err != nil || addr.Address != p.Email {
-		return p, errInput
+	if p.Email != "" {
+		addr, err := mail.ParseAddress(p.Email)
+		if err != nil || addr.Address != p.Email {
+			return p, errInput
+		}
 	}
 	return p, nil
 }
@@ -149,7 +168,58 @@ func lockForApply(db *gorm.DB, apply bool) *gorm.DB {
 	return db
 }
 
-func provision(db *gorm.DB, p profile, apply bool) (result, error) {
+// signupCredit 在同一钱包事务内登记已使用的注册赠券并加余额；普通补号绝不调用。
+func signupCredit(tx *gorm.DB, p profile, id int, apply bool, r *result) error {
+	digest := sha256.Sum256([]byte("pingx:verified-signup:usd1:v1:" + p.Subject))
+	key := fmt.Sprintf("%x", digest[:16])
+	var receipt model.Redemption
+	err := tx.Unscoped().Where(&model.Redemption{Key: key}).Take(&receipt).Error
+	if err == nil {
+		if receipt.UsedUserId != id || receipt.Status != common.RedemptionCodeStatusUsed {
+			r.Status = "conflict"
+		}
+		return nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return errDB
+	}
+	// 单位来自网关的生效选项；原生普发同时启用时拒绝叠加两份注册奖励。
+	var opts []model.Option
+	if err := tx.Where(map[string]interface{}{"key": []string{"QuotaPerUnit", "QuotaForNewUser"}}).Find(&opts).Error; err != nil {
+		return errDB
+	}
+	rate := fmt.Sprint(common.QuotaPerUnit)
+	for _, opt := range opts {
+		if opt.Key == "QuotaPerUnit" {
+			rate = opt.Value
+		}
+		if opt.Key == "QuotaForNewUser" && opt.Value != "0" {
+			return errProvider
+		}
+	}
+	amount, ok := new(big.Rat).SetString(rate)
+	if !ok || !amount.IsInt() || amount.Sign() <= 0 || !amount.Num().IsInt64() {
+		return errProvider
+	}
+	units := int(amount.Num().Int64())
+	if !apply {
+		r.Status = "missing"
+		return nil
+	}
+	now := time.Now().Unix()
+	receipt = model.Redemption{Key: key, Name: "统一注册赠额 $1", Status: common.RedemptionCodeStatusUsed, Quota: units, UsedUserId: id, CreatedTime: now, RedeemedTime: now}
+	if err := tx.Create(&receipt).Error; err != nil {
+		return errDB
+	}
+	upd := tx.Model(&model.User{}).Where("id = ? AND status = ?", id, common.UserStatusEnabled).UpdateColumn("quota", gorm.Expr("quota + ?", units))
+	if upd.Error != nil || upd.RowsAffected != 1 {
+		return errDB
+	}
+	r.Status = "created"
+	return nil
+}
+
+func provision(db *gorm.DB, p profile, apply, signup bool) (result, error) {
 	r := result{}
 	// Use the native provider row lock, shared with the original JIT writer.
 	// SQLite write serialization + existing unique constraints fail closed on races.
@@ -185,12 +255,22 @@ func provision(db *gorm.DB, p profile, apply bool) (result, error) {
 			}
 			// Existing mappings are authoritative; do not synchronize their profile or role.
 			r.Status = "present"
+			r.userID = existing.Id
+			if signup {
+				return signupCredit(tx, p, existing.Id, apply, &r)
+			}
 			return nil
 		}
 		var count int64
-		if err := tx.Unscoped().Model(&model.User{}).
-			Where("LOWER(username) = ? OR LOWER(email) = ?", strings.ToLower(p.Username), p.Email).
-			Count(&count).Error; err != nil {
+		conflicts := tx.Unscoped().Model(&model.User{})
+		if p.Email == "" {
+			conflicts = conflicts.Where("LOWER(username) = ?", strings.ToLower(p.Username))
+		} else {
+			conflicts = conflicts.Where(
+				"LOWER(username) = ? OR LOWER(email) = ?", strings.ToLower(p.Username), p.Email,
+			)
+		}
+		if err := conflicts.Count(&count).Error; err != nil {
 			return errDB
 		}
 		if count > 0 {
@@ -201,10 +281,13 @@ func provision(db *gorm.DB, p profile, apply bool) (result, error) {
 			r.Status = "missing"
 			return nil
 		}
-		// No login, token, password, quotas, role sync, or invitation rewards.
-		// Explicitly create a common user; native model defaults supply the group.
-		// Use the native insertion helper but never commit non-zero signup credits.
-		user := model.User{Username: p.Username, DisplayName: p.Username, Email: p.Email,
+		// 建号本身不签发会话，也不发邀请奖励；只有新版已激活注册任务才另记赠券。
+		// 原生插入保持普通用户及默认组；基础余额必须为零，再按受信任务决定是否赠额。
+		displayName := p.DisplayName
+		if displayName == "" {
+			displayName = p.Username
+		} // 旧补号命令仍只提供用户名。
+		user := model.User{Username: p.Username, DisplayName: displayName, Email: p.Email,
 			Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
 		if err := user.InsertWithTx(tx, 0); err != nil {
 			return errDB
@@ -217,6 +300,10 @@ func provision(db *gorm.DB, p profile, apply bool) (result, error) {
 			return errDB
 		}
 		r.Status = "created"
+		r.userID = user.Id
+		if signup {
+			return signupCredit(tx, p, user.Id, apply, &r)
+		}
 		return nil
 	}, &sql.TxOptions{ReadOnly: !apply})
 	// A driver/commit error can contain a DSN or row. Never return it.
@@ -230,6 +317,10 @@ func provision(db *gorm.DB, p profile, apply bool) (result, error) {
 }
 
 func run(args []string, in io.Reader, out io.Writer, getEnv func(string) string) error {
+	signup := len(args) > 0 && args[0] == "--signup-credit"
+	if signup {
+		args = args[1:]
+	}
 	apply := len(args) == 1 && args[0] == "--apply"
 	if len(args) != 0 && !apply {
 		return errInput
@@ -256,9 +347,28 @@ func run(args []string, in io.Reader, out io.Writer, getEnv func(string) string)
 	// A standalone CLI never loads native startup options. Explicitly guarantee
 	// zero signup credit before invoking the native helper.
 	common.QuotaForNewUser = 0
-	r, err := provision(db.WithContext(ctx), p, apply)
+	// 私有命令复用网关自己的缓存失效入口；重试仅刷新对应钱包，不重复加额。
+	if signup && apply {
+		common.RedisEnabled = getEnv("REDIS_CONN_STRING") != ""
+		if common.RedisEnabled {
+			opt, err := redis.ParseURL(getEnv("REDIS_CONN_STRING"))
+			if err != nil {
+				return errProvider
+			}
+			opt.MaxRetries = -1
+			opt.DialTimeout, opt.ReadTimeout, opt.WriteTimeout = 2*time.Second, 2*time.Second, 2*time.Second
+			common.RDB = redis.NewClient(opt)
+			defer common.RDB.Close()
+		}
+	}
+	r, err := provision(db.WithContext(ctx), p, apply, signup)
 	if err != nil {
 		return err
+	}
+	if signup && apply && r.userID > 0 && r.Status != "conflict" {
+		if err := model.InvalidateUserCache(r.userID); err != nil {
+			return errDB
+		}
 	}
 	if err := json.NewEncoder(out).Encode(r); err != nil {
 		return errors.New("provision_output_unavailable")

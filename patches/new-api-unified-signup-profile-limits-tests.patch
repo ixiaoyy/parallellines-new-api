@@ -1,0 +1,40 @@
+diff --git a/oauth/main_profile_test.go b/oauth/main_profile_test.go
+--- a/oauth/main_profile_test.go
++++ b/oauth/main_profile_test.go
+@@ -40,9 +40,9 @@
+ 	}{
+ 		{"email_verified", "true"}, {"email_verified", false}, {"email_verified", nil},
+ 		{"iss", "https://other.invalid"}, {"aud", "parallellines-openwebui"}, {"aud", []string{mainProfileClient}},
+-		{"sub", 53}, {"sub", ""}, {"preferred_username", ""}, {"preferred_username", strings.Repeat("a", 21)},
+-		{"name", strings.Repeat("a", 21)}, {"email", "not-an-email"}, {"email", "Name <x@example.invalid>"},
+-		{"email", strings.Repeat("a", 51) + "@example.invalid"},
++		{"sub", 53}, {"sub", ""}, {"preferred_username", ""}, {"preferred_username", strings.Repeat("a", 33)},
++		{"name", strings.Repeat("a", 81)}, {"email", "not-an-email"}, {"email", "Name <x@example.invalid>"},
++		{"email", strings.Repeat("a", 240) + "@example.invalid"},
+ 	} {
+ 		claims := profileTestClaims()
+ 		claims[mutation.key] = mutation.value
+@@ -83,7 +83,7 @@
+ 
+ func TestMainProfileUsernameUnicodeCharacterLimit(t *testing.T) {
+ 	p := profileTestProvider(t)
+-	for _, count := range []int{7, 20, 21} {
++	for _, count := range []int{7, 20, 21, 32, 33} {
+ 		claims := profileTestClaims()
+ 		claims["preferred_username"] = strings.Repeat("名", count)
+ 		body, err := common.Marshal(claims)
+@@ -91,12 +91,12 @@
+ 			t.Fatal(err)
+ 		}
+ 		user, err := p.parseMainProfile(body)
+-		if count <= model.UserNameMaxLength {
++		if count <= 32 {
+ 			if err != nil || user.Username != claims["preferred_username"] {
+ 				t.Fatalf("valid %d-character Chinese username was rejected or altered", count)
+ 			}
+ 		} else if err != ErrMainProfileUnverified {
+-			t.Fatal("21-character Chinese username was not rejected")
++			t.Fatal("33-character Chinese username was not rejected")
+ 		}
+ 	}
+ }

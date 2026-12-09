@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,7 +26,7 @@ func fixture(t *testing.T) *gorm.DB {
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&model.User{}, &model.UserOAuthBinding{}, &model.CustomOAuthProvider{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.UserOAuthBinding{}, &model.CustomOAuthProvider{}, &model.Option{}, &model.Redemption{}); err != nil {
 		t.Fatal(err)
 	}
 	provider := model.CustomOAuthProvider{
@@ -52,7 +53,7 @@ func countUsers(t *testing.T, db *gorm.DB, want int64) {
 
 func expect(t *testing.T, db *gorm.DB, p profile, apply bool, status string) {
 	t.Helper()
-	if got, err := provision(db, p, apply); err != nil || got.Status != status {
+	if got, err := provision(db, p, apply, false); err != nil || got.Status != status {
 		t.Fatalf("provision(%v) returned %q, %v; want %q", apply, got.Status, err, status)
 	}
 }
@@ -72,6 +73,27 @@ func TestInputValidation(t *testing.T) {
 	} {
 		if _, err := readProfile(strings.NewReader(bad)); err != errInput {
 			t.Fatalf("accepted invalid input")
+		}
+	}
+}
+
+func TestPhoneProjectionsMayShareNoEmailButNotSubjectOrUsername(t *testing.T) {
+	db := fixture(t)
+	one, err := readProfile(strings.NewReader(`{"subject":"31","username":"PhoneOne","email":null}`))
+	if err != nil || one.Email != "" {
+		t.Fatalf("valid phone profile rejected: %v", err)
+	}
+	expect(t, db, one, true, "created")
+	expect(t, db, one, true, "present")
+	expect(t, db, profile{Subject: "32", Username: "PhoneTwo"}, true, "created")
+	expect(t, db, profile{Subject: "33", Username: "PhoneOne"}, true, "conflict")
+	countUsers(t, db, 2)
+	for _, bad := range []string{
+		`{"subject":"31","username":"PhoneOne"}`,
+		`{"subject":"31","username":"PhoneOne","email":""}`,
+	} {
+		if _, err := readProfile(strings.NewReader(bad)); err != errInput {
+			t.Fatal("missing or malformed email accepted")
 		}
 	}
 }
@@ -118,25 +140,25 @@ func TestCollisionIncludesSoftDeletedAndDisabledBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, db, p, false, "conflict")
-	expect(t, db, profile{"20", "former", "other@sample.invalid"}, true, "conflict")
-	expect(t, db, profile{"21", "Other", "former@sample.invalid"}, true, "conflict")
+	expect(t, db, profile{"20", "former", "other@sample.invalid", ""}, true, "conflict")
+	expect(t, db, profile{"21", "Other", "former@sample.invalid", ""}, true, "conflict")
 	countUsers(t, db, 1)
 }
 
 func TestUnknownPolicyAndNonzeroGiftFailClosed(t *testing.T) {
 	db := fixture(t)
-	p := profile{"19", "Example", "example@sample.invalid"}
+	p := profile{"19", "Example", "example@sample.invalid", ""}
 	original := common.QuotaForNewUser
 	common.QuotaForNewUser = 7
 	t.Cleanup(func() { common.QuotaForNewUser = original })
-	if _, err := provision(db, p, true); err != errDB {
+	if _, err := provision(db, p, true, false); err != errDB {
 		t.Fatalf("nonzero credit path must roll back: %v", err)
 	}
 	countUsers(t, db, 0)
 	if err := db.Model(&model.CustomOAuthProvider{}).Where("id = ?", providerID).Update("access_policy", "{}").Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provision(db, p, true); err != errProvider {
+	if _, err := provision(db, p, true, false); err != errProvider {
 		t.Fatalf("unsupported access policy accepted: %v", err)
 	}
 	countUsers(t, db, 0)
@@ -179,5 +201,87 @@ func TestOpenDBRequiresExistingFileAndUsesReadOnlyMode(t *testing.T) {
 	t.Cleanup(func() { rw.Close() })
 	if err := db.Exec("INSERT INTO dry_test(id) VALUES (1)").Error; err != nil {
 		t.Fatal("write-mode SQLite connection rejected synthetic insert")
+	}
+}
+
+func TestVerifiedSignupGiftDoesNotRepeatAfterSpending(t *testing.T) {
+	db := fixture(t)
+	p := profile{"25", "Signup", "example@sample.invalid", ""}
+	if err := db.Create(&model.Option{Key: "QuotaPerUnit", Value: "430000"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	expect(t, db, p, true, "created") // 先由登录或普通补号建钱包
+	r, err := provision(db, p, true, true)
+	if err != nil || r.Status != "created" {
+		t.Fatal(r, err)
+	}
+	var user model.User
+	if db.First(&user).Error != nil || user.Quota != 430000 {
+		t.Fatal("wrong initial credit")
+	}
+	db.Model(&user).Update("quota", 71)
+	r, err = provision(db, p, true, true)
+	if err != nil || r.Status != "present" {
+		t.Fatal(r, err)
+	}
+	if db.First(&user).Error != nil || user.Quota != 71 {
+		t.Fatal("signup replay changed spent balance")
+	}
+}
+
+func TestMainProfileBoundsAndDisplayName(t *testing.T) {
+	db := fixture(t)
+	name, display := strings.Repeat("名", 32), strings.Repeat("显", 80)
+	email := strings.Repeat("u", 64) + "@" + strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 61)
+	data := fmt.Sprintf(`{"subject":"31","username":"%s","email":"%s","display_name":"%s"}`, name, email, display)
+	p, err := readProfile(strings.NewReader(data))
+	if err != nil || len(email) != 254 {
+		t.Fatal(err, len(email))
+	}
+	expect(t, db, p, true, "created")
+	var u model.User
+	if db.First(&u).Error != nil || u.Username != name || u.Email != email || u.DisplayName != display {
+		t.Fatal("profile truncated")
+	}
+}
+
+func TestSignupCreatesGrantAtomicallyAndNotDuringPreview(t *testing.T) {
+	db := fixture(t)
+	p := profile{Subject: "71", Username: "Wallet", Email: "wallet@example.invalid"}
+	if _, err := provision(db, p, false, true); err != nil {
+		t.Fatal(err)
+	}
+	countUsers(t, db, 0)
+	if err := db.Create(&model.Option{Key: "QuotaForNewUser", Value: "10"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provision(db, p, true, true); err != errProvider {
+		t.Fatal("global and campaign gifts must not overlap", err)
+	}
+	countUsers(t, db, 0)
+	if err := db.Model(&model.Option{}).Where(map[string]interface{}{"key": "QuotaForNewUser"}).Update("value", "0").Error; err != nil {
+		t.Fatal(err)
+	}
+	res, err := provision(db, p, true, true)
+	if err != nil || res.Status != "created" {
+		t.Fatal(res, err)
+	}
+	var user model.User
+	if db.First(&user).Error != nil || user.Quota != int(common.QuotaPerUnit) {
+		t.Fatal("fresh wallet missing grant")
+	}
+	var receipt model.Redemption
+	if db.First(&receipt).Error != nil || receipt.UsedUserId != user.Id {
+		t.Fatal("missing audit record")
+	}
+	if err := db.Delete(&receipt).Error; err != nil {
+		t.Fatal(err)
+	}
+	res, err = provision(db, p, true, true)
+	if err != nil || res.Status != "present" {
+		t.Fatal(res, err)
+	}
+	if db.First(&user).Error != nil || user.Quota != int(common.QuotaPerUnit) {
+		t.Fatal("archiving coupon repeated gift")
 	}
 }

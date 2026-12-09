@@ -1,0 +1,24 @@
+diff --git a/oauth/main_profile.go b/oauth/main_profile.go
+--- a/oauth/main_profile.go
++++ b/oauth/main_profile.go
+@@ -10,7 +10,6 @@
+ 	"unicode/utf8"
+ 
+ 	"github.com/QuantumNous/new-api/common"
+-	"github.com/QuantumNous/new-api/model"
+ )
+ 
+ const mainProfileIssuer = "https://pingxingxian.space/auth/oidc"
+@@ -121,9 +120,9 @@
+ func ValidateMainProfile(user *OAuthUser) error {
+ 	if user == nil || user.Extra["main_profile_verified"] != true ||
+ 		strings.TrimSpace(user.ProviderUserID) == "" || strings.TrimSpace(user.ProviderUserID) != user.ProviderUserID || len(user.ProviderUserID) > 128 ||
+-		strings.TrimSpace(user.Username) == "" || utf8.RuneCountInString(user.Username) > model.UserNameMaxLength ||
+-		strings.TrimSpace(user.DisplayName) == "" || utf8.RuneCountInString(user.DisplayName) > 20 ||
+-		utf8.RuneCountInString(user.Email) > 50 || user.Email != strings.TrimSpace(user.Email) {
++		strings.TrimSpace(user.Username) == "" || utf8.RuneCountInString(user.Username) > 32 ||
++		strings.TrimSpace(user.DisplayName) == "" || utf8.RuneCountInString(user.DisplayName) > 80 ||
++		utf8.RuneCountInString(user.Email) > 254 || user.Email != strings.TrimSpace(user.Email) {
+ 		return ErrMainProfileUnverified
+ 	}
+ 	if user.Extra["main_phone_only"] == true {

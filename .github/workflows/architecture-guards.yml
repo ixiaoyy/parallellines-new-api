@@ -30,3 +30,6 @@ jobs:
 
       - name: Validate example paid roles credential template
         run: node scripts/verify-tavern-paid-roles-config.mjs deploy/tavern-paid-roles.example.json
+
+      - name: Test the read-only release preflight
+        run: python3 -B -m unittest discover -s deploy -p test_plan_release.py

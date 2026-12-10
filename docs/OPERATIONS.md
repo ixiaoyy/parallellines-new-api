@@ -102,6 +102,42 @@ It does not assign balances or prove actual invoice parity. See
 maps are needed for this policy. Missing/invalid usage is an explicit failure,
 not a successful zero-cost request.
 
+## Immutable release preflight
+
+Run `python3 -B deploy/plan-release.py /private/path/to/approved-plan.json` from
+the existing New API deployment operator. This command cannot pull, build,
+write configuration, change feature flags, run migrations, or restart containers.
+It checks the current container, its source labels, actual binary, the fixed
+loopback status endpoint, the data mount, and the pinned Compose service hash.
+
+The bounded, operator-reviewed JSON has `schema: 1`, `scope` with `project` and
+`data_source`, and `before` / `target` identities. Each identity has `image`
+(native sha256 image ID, not a tag), `binary_sha256`, `compose_hash`,
+`revision` (the exact source commit), `version` (the image release label),
+and `runtime_version` (the independently pinned value compiled into the binary).
+Populate `before` from the last successful release receipt, not an unverified
+container. Populate `target` from the reviewed, locally staged image and the
+approved Compose model. Before approving the target, compare the old and new
+effective Compose models privately and require an image-only delta. Keep the
+exact binary digest, matching source archive digest/URL, source commit and
+rollback image receipt together. Never copy their values from a release name,
+an unrelated candidate's build recipe, or a green CI check. Do not publish the
+private plan. Container labels may use a longer release name than the version
+reported by the binary; the check deliberately treats them as separate facts.
+
+- `skip_unchanged`: the matching image, binary, Compose hash and health are
+  already verified. Do not rebuild, back up again or restart for this release.
+- `ready_for_review`: the approved baseline still matches and the reviewed
+  target is available by immutable ID. Carry the same staged image into the
+  existing locked, one-service image-only deployment procedure below. Re-run
+  the preflight immediately before the switch and again afterward; the latter
+  must return `skip_unchanged`. This is not an instruction to deploy on its own.
+- `blocked`: stop on missing/stale evidence, moved mounts, version or identity
+  drift. Do not update the plan to make unknown production state pass.
+
+This check intentionally does not read environment values, test sign-in, call a
+model or certify readiness for a new business policy.
+
 ## Upgrade and rollback
 
 1. Release source and reviewed patch from Git. Check source and patch hashes;

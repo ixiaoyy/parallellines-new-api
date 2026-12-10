@@ -5,9 +5,14 @@ used by the ParallelLines identity provider. The upstream UI is retained. Source
 **v0.13.2**, commit `bee339d279ccecbf8c8a89e14ddbbd902f78bd5d`; see
 `upstream.lock.json` and [NOTICE.md](NOTICE.md). License: [AGPL v3](LICENSE).
 
-## Current release
+## Release recipes
 
-The latest prepared release recipe is **v0.13.2-pkce.10**. Start with its
+For operations, start with the [immutable release preflight](docs/OPERATIONS.md#immutable-release-preflight).
+The repository head, a published source archive, and the live container are
+different things. Use the reviewed live image/source receipt to identify the
+installed release; neither this README nor the public version string is proof.
+
+The historical **v0.13.2-pkce.10** recipe is documented in its
 [release instructions](releases/v0.13.2-pkce.10/README.md)
 and [ordered release lock](releases/v0.13.2-pkce.10/upstream.lock.json).
 It derives from the complete [pkce.9 candidate](releases/v0.13.2-pkce.9/README.md),

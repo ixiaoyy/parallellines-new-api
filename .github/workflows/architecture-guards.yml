@@ -33,3 +33,9 @@ jobs:
 
       - name: Test the read-only release preflight
         run: python3 -B -m unittest discover -s deploy -p test_plan_release.py
+
+      - name: Test the guarded Compose release entry
+        run: |
+          sh -n deploy/compose-new-api.sh
+          sh deploy/compose-new-api.sh release-image --help | grep -F -- '--image-override'
+          python3 -B -m unittest discover -s deploy -p test_release_image.py

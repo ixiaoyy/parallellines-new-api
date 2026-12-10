@@ -138,6 +138,46 @@ reported by the binary; the check deliberately treats them as separate facts.
 This check intentionally does not read environment values, test sign-in, call a
 model or certify readiness for a new business policy.
 
+### Use the existing Compose entry for an image-only release
+
+On the approved Linux gateway host, from the existing Compose project directory
+and private operator environment, retain the active absolute `COMPOSE_FILE`
+chain and its env-file/Workspace AI overlay. For an artifact admitted for this
+release, stage one digest-addressable local image; never rebuild it on the gateway.
+Use the exact reviewed local repository digest (`name@sha256:...`), not a mutable
+tag or a source archive. Old tag-only or binary-only releases need a reviewed,
+digest-addressable staged artifact and exact live manifest first; do not apply
+the historical pkce.8→pkce.9 maintenance script to a newer release.
+
+Prepare a regular private image overlay at a stable absolute path with exactly
+this shape (quoted digest, LF and final newline):
+
+```yaml
+services:
+  newapi:
+    image: "registry.example.invalid/newapi@sha256:<64 lowercase hex>"
+```
+
+```sh
+sh /path/to/reviewed/deploy/compose-new-api.sh release-image /private/plan.json \
+  --image-override /private/reviewed-image.yaml --image-ref "$APPROVED_IMAGE_DIGEST"
+```
+
+The command defaults to checks only. `ready_image_only` means the current and
+target service hashes match, the locally staged digest maps to the exact
+reviewed native image, and the resolved Compose model differs only in
+`services.newapi.image`. The model is kept in process memory only; results never
+print it or credentials. Run under the existing exclusive deployment window
+with a reviewed recovery point and consistent SQLite backup, then add
+`--apply` to explicitly activate. It takes an additional local release lock,
+rechecks the live preimage, calls only `up -d --no-deps --no-build --pull never
+newapi`, and returns success only after rechecking the running candidate.
+`skip_unchanged` does not call Compose up, rebuild, or restart. For a successful
+release keep the reviewed image overlay in the active operator Compose chain
+and receipt; do not delete the file or revert to the abbreviated reference
+configuration. A blocked or uncertain result after the switch requires review
+under the same lock; no automatic rollback or database restore is attempted.
+
 ## Upgrade and rollback
 
 1. Release source and reviewed patch from Git. Check source and patch hashes;

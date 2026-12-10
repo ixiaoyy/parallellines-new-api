@@ -4,6 +4,11 @@ set -eu
 
 case "${1:-}" in
     ''|-*) echo 'compose-new-api: pass a Compose subcommand' >&2; exit 2 ;;
+    release-image)
+        shift
+        recipes_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+        exec python3 -B "$recipes_dir/release-image.py" "$@"
+        ;;
 esac
 
 marker=.deployment/workspace-ai-enabled

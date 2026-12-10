@@ -1,0 +1,436 @@
+diff --git a/web/src/app-entry.jsx b/web/src/app-entry.jsx
+new file mode 100644
+--- /dev/null
++++ b/web/src/app-entry.jsx
+@@ -0,0 +1,81 @@
++/*
++Copyright (C) 2025 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++
++import React from 'react';
++import ReactDOM from 'react-dom/client';
++import { BrowserRouter } from 'react-router-dom';
++import '@douyinfe/semi-ui/dist/css/semi.css';
++import { UserProvider } from './context/User';
++import 'react-toastify/dist/ReactToastify.css';
++import { StatusProvider } from './context/Status';
++import { ThemeProvider } from './context/Theme';
++import PageLayout from './components/layout/PageLayout';
++import './i18n/i18n';
++import Loading from './components/common/ui/Loading';
++import './index.css';
++import { LocaleProvider } from '@douyinfe/semi-ui';
++import { useTranslation } from 'react-i18next';
++import zh_CN from '@douyinfe/semi-ui/lib/es/locale/source/zh_CN';
++import en_GB from '@douyinfe/semi-ui/lib/es/locale/source/en_GB';
++
++// 欢迎信息（二次开发者未经允许不准将此移除）
++// Welcome message (Do not remove this without permission from the original developer)
++if (typeof window !== 'undefined') {
++  console.log(
++    '%cWE ❤ NEWAPI%c Github: https://github.com/QuantumNous/new-api',
++    'color: #10b981; font-weight: bold; font-size: 24px;',
++    'color: inherit; font-size: 14px;',
++  );
++}
++
++function SemiLocaleWrapper({ children }) {
++  const { i18n } = useTranslation();
++  const semiLocale = React.useMemo(
++    () => ({ zh: zh_CN, en: en_GB })[i18n.language] || zh_CN,
++    [i18n.language],
++  );
++  return <LocaleProvider locale={semiLocale}>{children}</LocaleProvider>;
++}
++
++// initialization
++
++const root = ReactDOM.createRoot(document.getElementById('root'));
++root.render(
++  <React.StrictMode>
++    {/* 首次按需语言加载由同一等待边界承接，避免翻译未就绪时无边界挂起。 */}
++    <React.Suspense fallback={<Loading />}>
++      <StatusProvider>
++        <UserProvider>
++          <BrowserRouter
++            future={{
++              v7_startTransition: true,
++              v7_relativeSplatPath: true,
++            }}
++          >
++            <ThemeProvider>
++              <SemiLocaleWrapper>
++                <PageLayout />
++              </SemiLocaleWrapper>
++            </ThemeProvider>
++          </BrowserRouter>
++        </UserProvider>
++      </StatusProvider>
++    </React.Suspense>
++  </React.StrictMode>,
++);
+diff --git a/web/src/components/auth/MainUnifiedLogin.jsx b/web/src/components/auth/MainUnifiedLogin.jsx
+--- a/web/src/components/auth/MainUnifiedLogin.jsx
++++ b/web/src/components/auth/MainUnifiedLogin.jsx
+@@ -1,4 +1,4 @@
+-import React, { useState } from 'react';
++import React, { useEffect, useState } from 'react';
+ import { useLocation } from 'react-router-dom';
+ import { useTranslation } from 'react-i18next';
+ import { Button } from '@douyinfe/semi-ui';
+@@ -10,6 +10,14 @@
+   const location = useLocation();
+   const [error, setError] = useState('');
+   const [busy, setBusy] = useState(false);
++  useEffect(() => {
++    const earlyEntry = document.getElementById('pl-main-login-entry');
++    if (earlyEntry && !earlyEntry.querySelector('button:disabled')) {
++      const active = earlyEntry.contains(document.activeElement);
++      earlyEntry.remove();
++      if (active) document.querySelector('[data-main-login-ready] button')?.focus();
++    }
++  }, []);
+   const login = async () => {
+     setBusy(true);
+     setError('');
+@@ -22,6 +30,7 @@
+   };
+   return (
+     <section
++      data-main-login-ready
+       style={{
+         width: 'calc(100% - 32px)',
+         maxWidth: 480,
+diff --git a/web/src/components/layout/PageLayout.jsx b/web/src/components/layout/PageLayout.jsx
+--- a/web/src/components/layout/PageLayout.jsx
++++ b/web/src/components/layout/PageLayout.jsx
+@@ -40,6 +40,7 @@
+ import { StatusContext } from '../../context/Status';
+ import { useLocation } from 'react-router-dom';
+ import { normalizeLanguage } from '../../i18n/language';
++import { warmLoginStatus } from '../../helpers/startup-status';
+ const { Sider, Content, Header } = Layout;
+ 
+ const PageLayout = () => {
+@@ -89,8 +90,8 @@
+ 
+   const loadStatus = async () => {
+     try {
+-      const res = await API.get('/api/status');
+-      const { success, data } = res.data;
++      const startupStatus = await warmLoginStatus();
++      const { success, data } = startupStatus ?? (await API.get('/api/status')).data;
+       if (success) {
+         statusDispatch({ type: 'set', payload: data });
+         setStatusData(data);
+diff --git a/web/src/helpers/main-login.js b/web/src/helpers/main-login.js
+new file mode 100644
+--- /dev/null
++++ b/web/src/helpers/main-login.js
+@@ -0,0 +1,31 @@
++export const MAIN_ORIGIN = 'https://pingxingxian.space';
++export const RETURN_KEY = 'pl-unified-return';
++export const LOGIN_START_PATH = '/api/oauth/pingxingxian/start';
++
++// 返回路径仅允许本站普通路径，不能把回调、恢复或凭据页变成重定向循环。
++export function safeUnifiedReturn(path) {
++  if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return '/';
++  const target = new URL(path, window.location.origin);
++  if (target.origin !== window.location.origin || /^\/(?:oauth|root-recovery|login|register|reset)(?:\/|$)/.test(target.pathname)) return '/';
++  return target.pathname + target.search + target.hash;
++}
++
++/** 与原控制台一致，切换登录前保留公开设置，清理旧账号的本地私有状态。 */
++export function clearUnifiedBrowserCache() {
++  for (const key of Object.keys(localStorage)) {
++    if (!['status', 'theme-mode', 'i18nextLng'].includes(key)) localStorage.removeItem(key);
++  }
++}
++
++/** 顶层显式登录和原会话接续复用同一个存储及回跳合同。 */
++export async function requestMainLogin(returnTo, explicit, request) {
++  sessionStorage.setItem(RETURN_KEY, safeUnifiedReturn(returnTo));
++  if (explicit) sessionStorage.removeItem('pl-unified-attempt');
++  clearUnifiedBrowserCache();
++  const response = await request(LOGIN_START_PATH);
++  const url = response?.data?.authorization_url;
++  const target = url && new URL(url);
++  if (!response?.success || !target || target.origin !== MAIN_ORIGIN || target.pathname !== '/auth/oidc/auth')
++    throw new Error('主站统一登录暂不可用，请重试');
++  window.location.assign(target.href);
++}
+diff --git a/web/src/helpers/startup-status.js b/web/src/helpers/startup-status.js
+new file mode 100644
+--- /dev/null
++++ b/web/src/helpers/startup-status.js
+@@ -0,0 +1,25 @@
++let startup;
++
++/** 匿名直接访问登录页时才预读状态；SPA 导航、账户回跳和独立 API 地址不改。 */
++export function isFreshLoginPage() {
++  try {
++    return /^\/login\/?$/.test(location.pathname) && !location.search && !location.hash && window === window.top &&
++      !import.meta.env.VITE_REACT_APP_SERVER_URL && typeof AbortSignal.timeout === 'function' &&
++      !localStorage.getItem('user') && !sessionStorage.getItem('pl-root-recovery');
++  } catch { return false; } // 保留原生入口处理禁用存储或不支持预读的浏览器。
++}
++
++/** React 与轻入口共用同一次匿名状态读取；只在页面生命周期内保留。 */
++export function warmLoginStatus() {
++  if (!isFreshLoginPage()) return null;
++  if (!startup) {
++    startup = fetch('/api/status', {
++      credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(3000),
++      headers: { 'New-API-User': '-1', 'Cache-Control': 'no-store' },
++    }).then(response => {
++      if (!response.ok) throw new Error('Status unavailable');
++      return response.json();
++    }).catch(() => null); // 原页面负责展示状态读取失败，不缓存错误结论。
++  }
++  return startup;
++}
+diff --git a/web/src/helpers/unified-web.js b/web/src/helpers/unified-web.js
+--- a/web/src/helpers/unified-web.js
++++ b/web/src/helpers/unified-web.js
+@@ -1,54 +1,21 @@
+ import { API, updateAPI } from './api';
+ import { showError } from './utils';
+ 
+-export const MAIN_ORIGIN = 'https://pingxingxian.space';
+-export const RETURN_KEY = 'pl-unified-return';
++import { MAIN_ORIGIN, clearUnifiedBrowserCache, requestMainLogin } from './main-login';
++export { MAIN_ORIGIN, RETURN_KEY, safeUnifiedReturn } from './main-login';
+ 
+-// 换号时清掉用户、游乐场消息/密钥及私有模块缓存；仅保留公开状态、语言和主题。
++// 控制台发出后续请求前重建原有 API 实例，避免沿用上一个账号的请求头。
+ export function clearUnifiedPrivateCache() {
+-  for (const key of Object.keys(localStorage)) {
+-    if (!['status', 'theme-mode', 'i18nextLng'].includes(key))
+-      localStorage.removeItem(key);
+-  }
++  clearUnifiedBrowserCache();
+   updateAPI();
+ }
+ 
+-// 返回路径仅允许本站普通路径，不能把回调、恢复或凭据页变成重定向循环。
+-export function safeUnifiedReturn(path) {
+-  if (
+-    typeof path !== 'string' ||
+-    !path.startsWith('/') ||
+-    path.startsWith('//') ||
+-    path.includes('\\')
+-  )
+-    return '/';
+-  const target = new URL(path, window.location.origin);
+-  if (
+-    target.origin !== window.location.origin ||
+-    /^\/(?:oauth|root-recovery|login|register|reset)(?:\/|$)/.test(
+-      target.pathname,
+-    )
+-  )
+-    return '/';
+-  return `${target.pathname}${target.search}${target.hash}`;
+-}
+-
+ // 复用原 RP 的一次性 S256 PKCE；服务端清本地会话，不触发主站退出或账号绑定。
+-export async function startMainUnifiedLogin(returnTo = '/', explicit = false) {
+-  sessionStorage.setItem(RETURN_KEY, safeUnifiedReturn(returnTo));
+-  if (explicit) sessionStorage.removeItem('pl-unified-attempt');
+-  clearUnifiedPrivateCache();
+-  const response = await API.post('/api/oauth/pingxingxian/start');
+-  const url = response.data?.data?.authorization_url;
+-  const target = url && new URL(url);
+-  if (
+-    !response.data?.success ||
+-    !target ||
+-    target.origin !== MAIN_ORIGIN ||
+-    target.pathname !== '/auth/oidc/auth'
+-  )
+-    throw new Error('主站统一登录暂不可用，请重试');
+-  window.location.assign(target.href);
++export function startMainUnifiedLogin(returnTo = '/', explicit = false) {
++  return requestMainLogin(returnTo, explicit, async (url) => {
++    updateAPI();
++    return (await API.post(url)).data;
++  });
+ }
+ 
+ // 退出票据只能回固定 Main；true 表示已重定向或已报告失败，调用方不可继续本地成功流程。
+diff --git a/web/src/index.jsx b/web/src/index.jsx
+--- a/web/src/index.jsx
++++ b/web/src/index.jsx
+@@ -1,81 +1,5 @@
+-/*
+-Copyright (C) 2025 QuantumNous
++/* SPDX-License-Identifier: AGPL-3.0-or-later */
++// Vite 会合并同一 HTML 的模块脚本，先启动轻入口，再加载原控制台。
++import './login-entry';
+ 
+-This program is free software: you can redistribute it and/or modify
+-it under the terms of the GNU Affero General Public License as
+-published by the Free Software Foundation, either version 3 of the
+-License, or (at your option) any later version.
+-
+-This program is distributed in the hope that it will be useful,
+-but WITHOUT ANY WARRANTY; without even the implied warranty of
+-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+-GNU Affero General Public License for more details.
+-
+-You should have received a copy of the GNU Affero General Public License
+-along with this program. If not, see <https://www.gnu.org/licenses/>.
+-
+-For commercial licensing, please contact support@quantumnous.com
+-*/
+-
+-import React from 'react';
+-import ReactDOM from 'react-dom/client';
+-import { BrowserRouter } from 'react-router-dom';
+-import '@douyinfe/semi-ui/dist/css/semi.css';
+-import { UserProvider } from './context/User';
+-import 'react-toastify/dist/ReactToastify.css';
+-import { StatusProvider } from './context/Status';
+-import { ThemeProvider } from './context/Theme';
+-import PageLayout from './components/layout/PageLayout';
+-import './i18n/i18n';
+-import Loading from './components/common/ui/Loading';
+-import './index.css';
+-import { LocaleProvider } from '@douyinfe/semi-ui';
+-import { useTranslation } from 'react-i18next';
+-import zh_CN from '@douyinfe/semi-ui/lib/es/locale/source/zh_CN';
+-import en_GB from '@douyinfe/semi-ui/lib/es/locale/source/en_GB';
+-
+-// 欢迎信息（二次开发者未经允许不准将此移除）
+-// Welcome message (Do not remove this without permission from the original developer)
+-if (typeof window !== 'undefined') {
+-  console.log(
+-    '%cWE ❤ NEWAPI%c Github: https://github.com/QuantumNous/new-api',
+-    'color: #10b981; font-weight: bold; font-size: 24px;',
+-    'color: inherit; font-size: 14px;',
+-  );
+-}
+-
+-function SemiLocaleWrapper({ children }) {
+-  const { i18n } = useTranslation();
+-  const semiLocale = React.useMemo(
+-    () => ({ zh: zh_CN, en: en_GB })[i18n.language] || zh_CN,
+-    [i18n.language],
+-  );
+-  return <LocaleProvider locale={semiLocale}>{children}</LocaleProvider>;
+-}
+-
+-// initialization
+-
+-const root = ReactDOM.createRoot(document.getElementById('root'));
+-root.render(
+-  <React.StrictMode>
+-    {/* 首次按需语言加载由同一等待边界承接，避免翻译未就绪时无边界挂起。 */}
+-    <React.Suspense fallback={<Loading />}>
+-      <StatusProvider>
+-        <UserProvider>
+-          <BrowserRouter
+-            future={{
+-              v7_startTransition: true,
+-              v7_relativeSplatPath: true,
+-            }}
+-          >
+-            <ThemeProvider>
+-              <SemiLocaleWrapper>
+-                <PageLayout />
+-              </SemiLocaleWrapper>
+-            </ThemeProvider>
+-          </BrowserRouter>
+-        </UserProvider>
+-      </StatusProvider>
+-    </React.Suspense>
+-  </React.StrictMode>,
+-);
++void import('./app-entry').catch((error) => console.error(error));
+diff --git a/web/src/login-entry.js b/web/src/login-entry.js
+new file mode 100644
+--- /dev/null
++++ b/web/src/login-entry.js
+@@ -0,0 +1,69 @@
++import { MAIN_ORIGIN, requestMainLogin } from './helpers/main-login';
++import { isFreshLoginPage, warmLoginStatus } from './helpers/startup-status';
++
++const entryId = 'pl-main-login-entry';
++
++async function showEarlyLogin() {
++  const status = await warmLoginStatus();
++  if (status?.success !== true || status.data?.main_unified_web_login_enabled !== true || !isFreshLoginPage() ||
++      document.querySelector('[data-main-login-ready]')) return;
++  const locale = localStorage.getItem('i18nextLng') || navigator.language || '';
++  if (!/^(zh(?:-CN|-Hans)?|en(?:-[a-z]{2})?)$/i.test(locale)) return;
++  const zh = /^zh/i.test(locale);
++  const entry = document.createElement('section');
++  entry.id = entryId;
++  entry.lang = zh ? 'zh' : 'en';
++  entry.style.cssText = 'position:fixed;inset:0;z-index:99;display:grid;place-items:start center;padding:0 16px;background:Canvas;color:CanvasText;';
++  const card = document.createElement('div');
++  card.style.cssText = 'box-sizing:border-box;width:min(100%,480px);margin:112px auto 48px;padding:32px;border:1px solid color-mix(in srgb, CanvasText 18%, Canvas);border-radius:16px;background:Canvas;box-shadow:0 8px 32px rgb(0 0 0 / .04);';
++  const title = document.createElement('h1');
++  title.textContent = zh ? '登录' : 'Sign in';
++  title.style.cssText = 'margin:0 0 16px;font:600 26px system-ui;';
++  const button = document.createElement('button');
++  button.type = 'button';
++  button.textContent = zh ? '使用平行线账号登录' : 'Sign in with ParallelLines';
++  button.style.cssText = 'width:100%;min-height:44px;background:#1c54c1;color:#fff;border:0;border-radius:6px;font:600 14px system-ui;cursor:pointer;';
++  const error = document.createElement('p');
++  error.setAttribute('role', 'alert');
++  button.addEventListener('click', async () => {
++    if (!isFreshLoginPage()) { entry.remove(); return; }
++    button.disabled = true;
++    error.textContent = '';
++    try {
++      // 仍由原有服务端发起一次性 PKCE；只在明确点击时发送 POST。
++      await requestMainLogin('/', true, async (url) => {
++        const response = await fetch(url, { method: 'POST', credentials: 'same-origin', cache: 'no-store',
++          redirect: 'error', signal: AbortSignal.timeout(12000), headers: { 'New-API-User': '-1' } });
++        return response.json();
++      });
++    } catch {
++      error.textContent = zh ? '主站统一登录暂不可用，请重试' : 'ParallelLines sign-in is temporarily unavailable. Please try again.';
++      button.disabled = false;
++    }
++  });
++  const navigation = document.createElement('p');
++  navigation.style.cssText = 'margin:20px 0 0;display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font:14px/1.8 system-ui;';
++  for (const [href, label] of [
++    [MAIN_ORIGIN + '/auth?mode=register', zh ? '注册账号' : 'Create an account'],
++    [MAIN_ORIGIN + '/auth?mode=forgot', zh ? '忘记密码' : 'Forgot password'],
++    ['/', zh ? '返回首页' : 'Back to home'],
++  ]) {
++    const link = document.createElement('a');
++    link.href = href;
++    link.textContent = label;
++    link.style.textDecoration = 'underline';
++    if (navigation.childNodes.length) {
++      const separator = document.createElement('span');
++      separator.setAttribute('aria-hidden','true');
++      separator.textContent = '·';
++      navigation.append(separator);
++    }
++    navigation.append(link);
++  }
++  card.append(title, button, navigation, error);
++  entry.append(card);
++  document.body.append(entry);
++}
++
++// 无法读取本地状态时，保留原 React 登录入口及原生错误流程。
++void showEarlyLogin().catch(() => {});

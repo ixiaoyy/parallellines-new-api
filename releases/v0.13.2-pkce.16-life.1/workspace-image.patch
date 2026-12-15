@@ -1,0 +1,707 @@
+diff --git a/middleware/workspace_image.go b/middleware/workspace_image.go
+new file mode 100644
+--- /dev/null
++++ b/middleware/workspace_image.go
+@@ -0,0 +1,81 @@
++package middleware
++
++import (
++	"bytes"
++	"encoding/base64"
++	"image/jpeg"
++	"mime/multipart"
++	"net/http"
++	"strings"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/gin-gonic/gin"
++)
++
++const WorkspaceImagePath = "/workspace-ai/internal/v1/images/edits"
++const WorkspaceImageModel = "gpt-image-1.5"
++const WorkspaceImageQuota = "workspace_image_quota"
++
++type workspaceEdit struct {
++	Quote  bool   `json:"quote"`
++	Quota  int    `json:"quota"`
++	Prompt string `json:"prompt"`
++	JPEG   string `json:"jpeg"`
++}
++
++// workspaceImageForm 仅转换已限长的单图指令；原始 JSON 仍用于票据校验。报价不接收照片。
++func workspaceImageForm(c *gin.Context, body []byte) ([]byte, string, error) {
++	var edit workspaceEdit
++	if err := common.DecodeStrictJSON(bytes.NewReader(body), &edit); err != nil {
++		return nil, "", err
++	}
++	var buf bytes.Buffer
++	w := multipart.NewWriter(&buf)
++	if edit.Quote {
++		if edit.Quota != 0 || edit.Prompt != "" || edit.JPEG != "" {
++			return nil, "", http.ErrNotSupported
++		}
++	} else {
++		if edit.Quota <= 0 || len(edit.Prompt) > 8192 || strings.TrimSpace(edit.Prompt) == "" {
++			return nil, "", http.ErrNotSupported
++		}
++		raw, err := base64.StdEncoding.Strict().DecodeString(edit.JPEG)
++		if err != nil || len(raw) > 256*1024 {
++			return nil, "", http.ErrNotSupported
++		}
++		config, err := jpeg.DecodeConfig(bytes.NewReader(raw))
++		if err != nil || config.Width > 1600 || config.Height > 1600 {
++			return nil, "", http.ErrNotSupported
++		}
++		file, err := w.CreateFormFile("image", "portrait.jpg")
++		if err != nil {
++			return nil, "", err
++		}
++		if _, err = file.Write(raw); err != nil {
++			return nil, "", err
++		}
++	}
++	for name, value := range map[string]string{"model": WorkspaceImageModel, "n": "1", "size": "1024x1024", "quality": "medium", "prompt": edit.Prompt} {
++		if err := w.WriteField(name, value); err != nil {
++			return nil, "", err
++		}
++	}
++	if err := w.Close(); err != nil {
++		return nil, "", err
++	}
++	c.Set(WorkspaceImageQuota, edit.Quota)
++	return buf.Bytes(), w.FormDataContentType(), nil
++}
++
++// WorkspaceImageLimit 在原生 TokenAuth 后仅授权该次图片请求，不扩展已存凭据或聊天白名单。
++func WorkspaceImageLimit(c *gin.Context) {
++	v, _ := c.Get(workspaceAIIdentityKey)
++	identity, ok := v.(chatOAuthIdentity)
++	if !ok || identity.userID != c.GetInt("id") || identity.tokenID != c.GetInt("token_id") || c.Request.URL.Path != "/v1/images/edits" {
++		c.AbortWithStatus(http.StatusForbidden)
++		return
++	}
++	common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{WorkspaceImageModel: true})
++	c.Next()
++}
+diff --git a/middleware/workspace_ai.go b/middleware/workspace_ai.go
+--- a/middleware/workspace_ai.go
++++ b/middleware/workspace_ai.go
+@@ -142,7 +142,8 @@
+ 		c.AbortWithStatus(http.StatusNotFound)
+ 		return
+ 	}
+-	if c.Request.RequestURI != WorkspaceAIPath || c.GetHeader("Content-Type") != "application/json" {
++	imageEdit := c.Request.RequestURI == WorkspaceImagePath && os.Getenv("WORKSPACE_IMAGE_ENABLED") == "true"
++	if (!imageEdit && c.Request.RequestURI != WorkspaceAIPath) || c.GetHeader("Content-Type") != "application/json" {
+ 		c.AbortWithStatus(http.StatusBadRequest)
+ 		return
+ 	}
+@@ -153,29 +154,43 @@
+ 		c.AbortWithStatus(http.StatusUnauthorized)
+ 		return
+ 	}
+-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, workspaceMaxRequestBytes+1))
+-	if err != nil || len(body) > workspaceMaxRequestBytes {
++	limit := int64(workspaceMaxRequestBytes)
++	if imageEdit {
++		limit = 448 * 1024
++	}
++	body, err := io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
++	if err != nil || int64(len(body)) > limit {
+ 		c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+ 		return
+ 	}
+-	var message workspaceRequest
+-	if !utf8.Valid(body) || common.DecodeStrictJSON(bytes.NewReader(body), &message) != nil ||
+-		!validWorkspaceMessages(message) {
+-		c.AbortWithStatus(http.StatusBadRequest)
+-		return
+-	}
+-	models, selected := workspaceModelPolicy()
+-	if !slices.Contains(models, selected) {
+-		c.AbortWithStatus(http.StatusServiceUnavailable)
+-		return
+-	}
+-	if !slices.Contains(models, message.Model) {
+-		c.AbortWithStatus(http.StatusForbidden)
+-		return
+-	}
+-	// 对原始正文兑换一次性授权，进入原生转发时只使用验证后的字段。
+ 	digest := sha256.Sum256(body)
+-	canonical, err := common.Marshal(message)
++	var canonical []byte
++	media, path := "application/json", "/v1/chat/completions"
++	if imageEdit {
++		path = "/v1/images/edits"
++		if !utf8.Valid(body) {
++			c.AbortWithStatus(http.StatusBadRequest)
++			return
++		}
++		canonical, media, err = workspaceImageForm(c, body)
++	} else {
++		var message workspaceRequest
++		if !utf8.Valid(body) || common.DecodeStrictJSON(bytes.NewReader(body), &message) != nil ||
++			!validWorkspaceMessages(message) {
++			c.AbortWithStatus(http.StatusBadRequest)
++			return
++		}
++		models, selected := workspaceModelPolicy()
++		if !slices.Contains(models, selected) {
++			c.AbortWithStatus(http.StatusServiceUnavailable)
++			return
++		}
++		if !slices.Contains(models, message.Model) {
++			c.AbortWithStatus(http.StatusForbidden)
++			return
++		}
++		canonical, err = common.Marshal(message)
++	}
+ 	if err != nil {
+ 		c.AbortWithStatus(http.StatusBadRequest)
+ 		return
+@@ -244,10 +259,10 @@
+ 	c.Set(workspaceAIIdentityKey, chatOAuthIdentity{userID: user.Id, tokenID: token.Id})
+ 	// 清除入站凭据，只把已核验用户的服务端令牌交给原生 TokenAuth。
+ 	c.Request = c.Request.WithContext(ctx)
+-	c.Request.Header = http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + token.Key}}
++	c.Request.Header = http.Header{"Content-Type": {media}, "Authorization": {"Bearer " + token.Key}}
+ 	c.Request.Body = io.NopCloser(bytes.NewReader(canonical))
+ 	c.Request.ContentLength = int64(len(canonical))
+-	c.Request.URL.Path = "/v1/chat/completions"
++	c.Request.URL.Path = path
+ 	c.Request.RequestURI = c.Request.URL.Path
+ 	c.Next()
+ }
+diff --git a/router/relay-router.go b/router/relay-router.go
+--- a/router/relay-router.go
++++ b/router/relay-router.go
+@@ -21,6 +21,11 @@
+ 		middleware.WorkspaceAIAuth, middleware.TokenAuth(), middleware.WorkspaceWalletOnly,
+ 		middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+ 			controller.Relay(c, types.RelayFormatOpenAI)
++		})
++	router.POST(middleware.WorkspaceImagePath, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(),
++		middleware.WorkspaceAIAuth, middleware.TokenAuth(), middleware.WorkspaceImageLimit, middleware.WorkspaceWalletOnly,
++		middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
++			controller.Relay(c, types.RelayFormatOpenAIImage)
+ 		})
+ 	// https://platform.openai.com/docs/api-reference/introduction
+ 	modelsRouter := router.Group("/v1/models")
+diff --git a/controller/relay.go b/controller/relay.go
+--- a/controller/relay.go
++++ b/controller/relay.go
+@@ -26,6 +26,7 @@
+ 
+ 	"github.com/bytedance/gopkg/util/gopool"
+ 	"github.com/samber/lo"
++	"github.com/shopspring/decimal"
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/gorilla/websocket"
+@@ -152,12 +153,43 @@
+ 
+ 	relayInfo.SetEstimatePromptTokens(tokens)
+ 
+-	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
+-	if err != nil {
+-		newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+-		return
+-	}
+-
++	var priceData types.PriceData
++	// 仅主站验票的固定单图入口按张结算，不改普通 API、Chat 或其他入口的原生价格。
++	if requested, ok := c.Get(middleware.WorkspaceImageQuota); ok {
++		if !middleware.IsWorkspaceAI(c) || relayFormat != types.RelayFormatOpenAIImage ||
++			relayInfo.OriginModelName != middleware.WorkspaceImageModel ||
++			common.GetContextKeyInt(c, constant.ContextKeyChannelType) != constant.ChannelTypeOpenAI ||
++			common.QuotaPerUnit <= 0 {
++			c.AbortWithStatus(http.StatusServiceUnavailable)
++			return
++		}
++		const baseQuota = 25000
++		group := helper.HandleGroupRatio(c, relayInfo)
++		// 与按次原生结算使用相同的十进制分组倍率和舍入，不允许误配为免费。
++		unit := float64(baseQuota) / common.QuotaPerUnit
++		quota := int(decimal.NewFromFloat(unit).Mul(decimal.NewFromFloat(common.QuotaPerUnit)).
++			Mul(decimal.NewFromFloat(group.GroupRatio)).Round(0).IntPart())
++		if quota <= 0 {
++			c.AbortWithStatus(http.StatusServiceUnavailable)
++			return
++		}
++		if requested == 0 {
++			c.JSON(http.StatusOK, gin.H{"quota": quota})
++			return
++		}
++		if requested != quota {
++			c.AbortWithStatus(http.StatusConflict)
++			return
++		}
++		priceData = types.PriceData{UsePrice: true, ModelPrice: unit, GroupRatioInfo: group, QuotaToPreConsume: quota}
++		relayInfo.PriceData = priceData
++	} else {
++		priceData, err = helper.ModelPriceHelper(c, relayInfo, tokens, meta)
++		if err != nil {
++			newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
++			return
++		}
++	}
+ 	// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
+ 
+ 	if priceData.FreeModel {
+diff --git a/relay/channel/api_request.go b/relay/channel/api_request.go
+--- a/relay/channel/api_request.go
++++ b/relay/channel/api_request.go
+@@ -339,6 +339,10 @@
+ 	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("new request failed: %w", err)
++	}
++	// 私有图片请求与一次性授权共用总超时，断开后取消在途请求。
++	if _, ok := common2.GetContextKey(c, appconstant.ContextKeyWorkspaceAIIdentity); ok {
++		req = req.WithContext(c.Request.Context())
+ 	}
+ 	// set form data
+ 	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+diff --git a/relay/image_handler.go b/relay/image_handler.go
+--- a/relay/image_handler.go
++++ b/relay/image_handler.go
+@@ -1,6 +1,11 @@
+ package relay
+ 
+ import (
++	"encoding/base64"
++	"image"
++	_ "image/jpeg"
++	_ "image/png"
++
+ 	"bytes"
+ 	"fmt"
+ 	"io"
+@@ -106,6 +111,10 @@
+ 		}
+ 	}
+ 
++	// 仅工作台出图要求单张可解码的内联结果，拒绝空成功或外部 URL，交原生路径退款。
++	if _, ok := common.GetContextKey(c, constant.ContextKeyWorkspaceAIIdentity); ok && !validWorkspaceImage(httpResp) {
++		return types.NewErrorWithStatusCode(fmt.Errorf("invalid image response"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
++	}
+ 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
+ 	if newAPIError != nil {
+ 		// reset status code 重置状态码
+@@ -155,3 +164,34 @@
+ 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
+ 	return nil
+ }
++
++// validWorkspaceImage 有界读取供应商响应，校验成功后恢复原始正文供原生用量处理。
++func validWorkspaceImage(resp *http.Response) bool {
++	if resp == nil {
++		return false
++	}
++	defer resp.Body.Close()
++	const limit = 12 << 20
++	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
++	var result struct {
++		Data []struct {
++			Image string `json:"b64_json"`
++		}
++	}
++	if err != nil || len(data) > limit || common.Unmarshal(data, &result) != nil || len(result.Data) != 1 {
++		return false
++	}
++	raw, err := base64.StdEncoding.Strict().DecodeString(result.Data[0].Image)
++	if err != nil {
++		return false
++	}
++	cfg, kind, err := image.DecodeConfig(bytes.NewReader(raw))
++	if err != nil || (kind != "png" && kind != "jpeg") || cfg.Width != 1024 || cfg.Height != 1024 {
++		return false
++	}
++	if _, _, err = image.Decode(bytes.NewReader(raw)); err != nil {
++		return false
++	}
++	resp.Body = io.NopCloser(bytes.NewReader(data))
++	return true
++}
+diff --git a/web/src/components/layout/Footer.jsx b/web/src/components/layout/Footer.jsx
+--- a/web/src/components/layout/Footer.jsx
++++ b/web/src/components/layout/Footer.jsx
+@@ -248,7 +248,7 @@
+       {/* 对应源码入口独立于自定义页脚；未登录也可访问，原上游署名保持不变。 */}
+       <div className='px-6 pb-4 text-center text-sm'>
+         <a
+-          href='https://github.com/ixiaoyy/parallellines-new-api/releases/tag/v0.13.2-pkce.16-loginfix.7-models62.2-reasoning-console-recovery-signup.1'
++          href='https://github.com/ixiaoyy/parallellines-new-api/releases/tag/v0.13.2-pkce.16-life.1'
+           target='_blank'
+           rel='noopener noreferrer'
+           className='!text-semi-color-primary hover:underline'
+diff --git a/DEPLOYED_BUILD.md b/DEPLOYED_BUILD.md
+--- a/DEPLOYED_BUILD.md
++++ b/DEPLOYED_BUILD.md
+@@ -1,4 +1,3 @@
+-New API: bun 1.4.4, Go 1.26.1, linux amd64.
+-VITE_REACT_APP_VERSION=v0.13.2-pkce.16-loginfix.7-models62.2-reasoning
+-DISABLE_ESLINT_PLUGIN=true
+-Published patch: 63ec256ed7cd7dee85da37278b294dd624913373
++Base: v0.13.2-pkce.16-loginfix.7-models62.2-reasoning-console-recovery-signup.1 corresponding source.
++Go 1.26.1, Bun 1.4.4, linux amd64. VITE_REACT_APP_VERSION=v0.13.2-pkce.16-life.1, DISABLE_ESLINT_PLUGIN=true.
++Version and modifications: v0.13.2-pkce.16-life.1 / releases/v0.13.2-pkce.16-life.1/workspace-image.patch.
+diff --git a/router/workspace_ai_integration_test.go b/router/workspace_ai_integration_test.go
+new file mode 100644
+--- /dev/null
++++ b/router/workspace_ai_integration_test.go
+@@ -0,0 +1,353 @@
++package router
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"fmt"
++	"image"
++	"image/jpeg"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/i18n"
++	"github.com/QuantumNous/new-api/middleware"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/QuantumNous/new-api/setting/ratio_setting"
++	"github.com/gin-gonic/gin"
++	"gorm.io/gorm/logger"
++)
++
++// 使用内存 SQLite、一次性兑换替身及仅监听本机的模型服务，走实际路由和原生计费。
++func TestWorkspaceAINativeWallet(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	if err := i18n.Init(); err != nil {
++		t.Fatal(err)
++	}
++	db, logs, path, master := model.DB, model.LOG_DB, common.SQLitePath, common.IsMasterNode
++	redis, batch, memory := common.RedisEnabled, common.BatchUpdateEnabled, common.MemoryCacheEnabled
++	logEnabled, retry, count := common.LogConsumeEnabled, common.RetryTimes, constant.CountToken
++	streamTimeout := constant.StreamingTimeout
++	prices := ratio_setting.ModelPrice2JSONString()
++	t.Setenv("SQL_DSN", "local")
++	t.Setenv("SQL_MAX_OPEN_CONNS", "1")
++	t.Setenv("WORKSPACE_AI_ENABLED", "false")
++	t.Setenv("PL_PLATFORM_DEFAULT_MODEL", "gpt-6-luna")
++	common.SQLitePath = "file:workspace-ai-integration?mode=memory&cache=shared"
++	common.IsMasterNode, common.RedisEnabled, common.BatchUpdateEnabled, common.MemoryCacheEnabled = false, false, false, false
++	common.LogConsumeEnabled, common.RetryTimes, constant.CountToken = true, 2, false
++	constant.StreamingTimeout = 10
++	if err := model.InitDB(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		conn, _ := model.DB.DB()
++		_ = conn.Close()
++		model.DB, model.LOG_DB, common.SQLitePath, common.IsMasterNode = db, logs, path, master
++		common.RedisEnabled, common.BatchUpdateEnabled, common.MemoryCacheEnabled = redis, batch, memory
++		common.LogConsumeEnabled, common.RetryTimes, constant.CountToken = logEnabled, retry, count
++		constant.StreamingTimeout = streamTimeout
++		_ = ratio_setting.UpdateModelPriceByJSONString(prices)
++	})
++	model.DB.Logger = logger.Default.LogMode(logger.Silent)
++	model.LOG_DB = model.DB
++	if err := model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.CustomOAuthProvider{},
++		&model.UserOAuthBinding{}, &model.Channel{}, &model.Ability{}, &model.UserSubscription{}, &model.Log{}); err != nil {
++		t.Fatal(err)
++	}
++	insert := func(row any) {
++		t.Helper()
++		if err := model.DB.Create(row).Error; err != nil {
++			t.Fatal(err)
++		}
++	}
++	insert(&model.CustomOAuthProvider{Id: 1, Name: "fixture", Slug: "pingxingxian", Enabled: true,
++		UserIdField: "sub", UserInfoEndpoint: model.OAuthRelayUserInfoURL})
++	const balance = 100000
++	const preference = `{"billing_preference":"subscription_only"}`
++	for i, quota := range []int{balance, 0} {
++		sub := fmt.Sprint(200 + i)
++		id := 500 + i
++		insert(&model.User{Id: id, Username: "user-" + sub, AffCode: sub, Role: common.RoleCommonUser,
++			Status: common.UserStatusEnabled, Group: "default", Quota: quota, Setting: preference})
++		insert(&model.UserOAuthBinding{UserId: id, ProviderId: 1, ProviderUserId: sub})
++	}
++
++	var imageCalls atomic.Int32
++	var sample bytes.Buffer
++	if err := jpeg.Encode(&sample, image.NewRGBA(image.Rect(0, 0, 1024, 1024)), nil); err != nil {
++		t.Fatal(err)
++	}
++	photo := base64.StdEncoding.EncodeToString(sample.Bytes())
++	var generations atomic.Int32
++	var fail atomic.Bool
++	var waitForCancel atomic.Bool
++	started, disconnected := make(chan struct{}), make(chan struct{})
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/v1/images/edits" {
++			imageCalls.Add(1)
++			if r.Header.Get("Authorization") != "Bearer fixture-model-key" || r.Header.Get("X-Workspace-AI-Ticket") != "" || r.FormValue("model") != "gpt-image-1.5" || r.FormValue("quality") != "medium" || r.FormValue("size") != "1024x1024" || r.FormValue("n") != "1" || len(r.MultipartForm.File["image"]) != 1 {
++				t.Error("invalid image handoff")
++			}
++			w.Header().Set("Content-Type", "application/json")
++			if fail.Load() {
++				io.WriteString(w, `{"data":[]}`)
++				return
++			}
++			fmt.Fprintf(w, `{"data":[{"b64_json":"%s"}]}`, photo)
++			return
++		}
++		generations.Add(1)
++		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer fixture-model-key" ||
++			r.Header.Get("X-Workspace-AI-Ticket") != "" || r.Header.Get("Cookie") != "" {
++			t.Error("unexpected model path or credentials")
++		}
++		if waitForCancel.Load() {
++			// 读完请求体后，HTTP 服务端才能监测对端关闭连接。
++			if _, err := io.Copy(io.Discard, io.LimitReader(r.Body, 4096)); err != nil {
++				t.Error(err)
++			}
++			close(started)
++			select {
++			case <-r.Context().Done():
++				close(disconnected)
++			case <-time.After(3 * time.Second):
++				t.Error("gateway failed to cancel the model request")
++			}
++			return
++		}
++		if fail.Load() {
++			w.Header().Set("Content-Type", "application/json")
++			w.WriteHeader(http.StatusPaymentRequired)
++			_, _ = io.WriteString(w, `{"error":{"code":"insufficient_user_quota","message":"provider account"}}`)
++			return
++		}
++		var payload struct {
++			Messages []struct{ Role string }
++		}
++		if err := common.DecodeJson(r.Body, &payload); err != nil ||
++			len(payload.Messages) != 3 || payload.Messages[1].Role != "assistant" {
++			t.Error("follow-up did not reach the native upstream")
++		}
++		w.Header().Set("Content-Type", "text/event-stream")
++		_, _ = io.WriteString(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6-luna\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":\"stop\"}]}\n\n"+
++			"data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6-luna\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n"+
++			"data: [DONE]\n\n")
++	}))
++	defer upstream.Close()
++	insert(&model.Channel{Id: 701, Type: constant.ChannelTypeOpenAI, Name: "workspace-only fixture",
++		Key: "fixture-model-key", Status: common.ChannelStatusEnabled, BaseURL: &upstream.URL,
++		Models: "gpt-6-luna,gpt-image-1.5", Group: "default"})
++	insert(&model.Ability{Group: "default", Model: "gpt-6-luna", ChannelId: 701, Enabled: true})
++	insert(&model.Ability{Group: "default", Model: "gpt-image-1.5", ChannelId: 701, Enabled: true})
++	if err := ratio_setting.UpdateModelPriceByJSONString(`{"gpt-6-luna":0.001}`); err != nil {
++		t.Fatal(err)
++	}
++	service.InitHttpClient()
++
++	type claim struct{ sub, digest, code string }
++	var ticketLock sync.Mutex
++	entries := map[string]claim{}
++	exchange := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/workspace/ai/redeem" ||
++			r.Header.Get("Authorization") != "Bearer "+strings.Repeat("S", 43) {
++			t.Error("unexpected exchange request")
++		}
++		var proof struct{ Ticket, Digest string }
++		if err := common.DecodeJson(r.Body, &proof); err != nil {
++			t.Error(err)
++		}
++		ticketLock.Lock()
++		value := entries[proof.Ticket]
++		delete(entries, proof.Ticket)
++		ticketLock.Unlock()
++		w.Header().Set("Content-Type", "application/json")
++		if value.digest != proof.Digest {
++			w.WriteHeader(http.StatusUnauthorized)
++			_, _ = io.WriteString(w, `{"error":{"code":"workspace_ai_ticket_invalid"}}`)
++			return
++		}
++		if value.code != "" {
++			w.WriteHeader(http.StatusUnauthorized)
++			body, _ := common.Marshal(gin.H{"error": gin.H{"code": value.code}})
++			_, _ = w.Write(body)
++			return
++		}
++		body, _ := common.Marshal(gin.H{"sub": value.sub})
++		_, _ = w.Write(body)
++	}))
++	defer exchange.Close()
++	t.Setenv("WORKSPACE_AI_SERVICE_SECRET", strings.Repeat("S", 43))
++	t.Setenv("WORKSPACE_AI_EXCHANGE_URL", exchange.URL+"/api/v1/workspace/ai/redeem")
++
++	router := gin.New()
++	router.Use(middleware.RequestId())
++	SetRelayRouter(router)
++	requestContext := func(ctx context.Context, method, path, key, ticket, body string) *httptest.ResponseRecorder {
++		req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
++		req.Header.Set("Authorization", "Bearer "+key)
++		req.Header.Set("X-Workspace-AI-Ticket", ticket)
++		req.Header.Set("Content-Type", "application/json")
++		req.Header.Set("Cookie", "browser=must-not-forward")
++		res := httptest.NewRecorder()
++		router.ServeHTTP(res, req)
++		return res
++	}
++	request := func(method, path, key, ticket, body string) *httptest.ResponseRecorder {
++		return requestContext(context.Background(), method, path, key, ticket, body)
++	}
++	require := func(response *httptest.ResponseRecorder, status int, text string) {
++		t.Helper()
++		if response.Code != status || !strings.Contains(response.Body.String(), text) {
++			t.Fatalf("want %d %q: got %d %s", status, text, response.Code, response.Body.String())
++		}
++	}
++	policy := func() *httptest.ResponseRecorder {
++		return request("GET", "/workspace-ai/v1/policy", "", "", "")
++	}
++	require(policy(), 404, "")
++	t.Setenv("WORKSPACE_AI_ENABLED", "true")
++	require(policy(), 200, `"default_model":"gpt-6-luna"`)
++	t.Setenv("PL_PLATFORM_DEFAULT_MODEL", "not-approved")
++	require(policy(), 503, "")
++	t.Setenv("PL_PLATFORM_DEFAULT_MODEL", "gpt-6-luna")
++	const single = `{"model":"gpt-6-luna","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":128,"messages":[{"role":"user","content":"fixture question"}]}`
++	const follow = `{"model":"gpt-6-luna","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":128,"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"},{"role":"user","content":"three"}]}`
++	secret := strings.Repeat("S", 43)
++	call := func(ticket, body string) *httptest.ResponseRecorder {
++		return request("POST", middleware.WorkspaceAIPath, secret, ticket, body)
++	}
++	issue := func(id byte, sub, body, code string) string {
++		ticket := strings.Repeat(string(id), 43)
++		digest := sha256.Sum256([]byte(body))
++		ticketLock.Lock()
++		entries[ticket] = claim{sub, hex.EncodeToString(digest[:]), code}
++		ticketLock.Unlock()
++		return ticket
++	}
++	// 同一测试同时回归普通聊天请求，确保临时权限与原生账单隔离。
++	quote := `{"quote":true}`
++	edit := func(sub, body string) *httptest.ResponseRecorder {
++		return request("POST", middleware.WorkspaceImagePath, secret, issue('Z', sub, body, ""), body)
++	}
++	t.Setenv("WORKSPACE_IMAGE_ENABLED", "false")
++	require(edit("200", quote), 400, "")
++	t.Setenv("WORKSPACE_IMAGE_ENABLED", "true")
++	require(edit("200", quote), 200, `"quota":25000`)
++	require(edit("200", `{"quote":true,"model":"bad"}`), 400, "")
++	render := fmt.Sprintf(`{"quota":25000,"prompt":"cat","jpeg":"%s"}`, photo)
++	require(edit("200", strings.Replace(render, "25000", "24999", 1)), 409, "")
++	require(edit("201", render), 403, "insufficient_user_quota")
++	if imageCalls.Load() != 0 {
++		t.Fatal("unexpected image call")
++	}
++	fake := strings.Repeat("T", 43)
++	require(request("POST", middleware.WorkspaceAIPath, "invalid", fake, single), 401, "")
++	require(call(fake, strings.Replace(single, "gpt-6-luna", "not-approved", 1)), 403, "")
++	require(call(fake, strings.Replace(single, `"role":"user"`, `"role":"system"`, 1)), 400, "")
++	require(call(fake, strings.Replace(single, `"stream":true`, `"tools":[],"stream":true`, 1)), 400, "")
++	require(call(fake, strings.Repeat(" ", 96*1024+1)), 413, "")
++	require(call(issue('a', "200", single, ""), single+" "), 401, "workspace_ai_ticket_invalid")
++	require(call(strings.Repeat("a", 43), single), 401, "workspace_ai_ticket_invalid")
++	require(call(issue('b', "200", single, "unified_login_required"), single), 401, "workspace_ai_session_invalid")
++	require(call(issue('c', "999", single, ""), single), 403, "workspace_ai_account_unbound")
++	require(call(issue('d', "201", single, ""), single), 403, "insufficient_user_quota")
++	if generations.Load() != 0 {
++		t.Fatal("a rejected request reached the model")
++	}
++	require(call(issue('e', "200", follow, ""), follow), 200, "fixture answer")
++	require(call(strings.Repeat("e", 43), follow), 401, "workspace_ai_ticket_invalid")
++
++	var payer model.User
++	var record model.Log
++	if err := model.DB.First(&payer, 500).Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := model.DB.Where("type = ? AND user_id = ?", model.LogTypeConsume, payer.Id).First(&record).Error; err != nil {
++		t.Fatal(err)
++	}
++	if record.Quota <= 0 || payer.Quota != balance-record.Quota || record.TokenName != "Workspace AI internal" ||
++		record.PromptTokens != 7 || record.CompletionTokens != 3 || payer.Setting != preference {
++		t.Fatalf("native settlement/debit mismatch: remaining %d, billed %d, token usage %d/%d",
++			payer.Quota, record.Quota, record.PromptTokens, record.CompletionTokens)
++	}
++	var token model.Token
++	if err := model.DB.Where("user_id = ? AND internal_purpose = ?", payer.Id, model.WorkspaceAITokenPurpose).First(&token).Error; err != nil {
++		t.Fatal(err)
++	}
++	require(request("POST", "/v1/chat/completions", token.Key, "", single), 401, "")
++	fail.Store(true)
++	require(call(issue('f', "200", follow, ""), follow), 502, "")
++	if generations.Load() != 2 {
++		t.Fatal("a failed generation was retried")
++	}
++	checkRefund := func() {
++		t.Helper()
++		deadline := time.Now().Add(time.Second)
++		for {
++			quota, err := model.GetUserQuota(payer.Id, true)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if quota == payer.Quota {
++				return
++			}
++			if time.Now().After(deadline) {
++				t.Fatalf("failed model call was not refunded: %d, expected %d", quota, payer.Quota)
++			}
++			time.Sleep(10 * time.Millisecond)
++		}
++	}
++	checkRefund()
++	waitForCancel.Store(true)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	finished := make(chan *httptest.ResponseRecorder, 1)
++	ticket := issue('g', "200", follow, "")
++	go func() { finished <- requestContext(ctx, "POST", middleware.WorkspaceAIPath, secret, ticket, follow) }()
++	select {
++	case <-started:
++		cancel()
++	case <-time.After(time.Second):
++		t.Fatal("model request did not start")
++	}
++	select {
++	case <-disconnected:
++	case <-time.After(time.Second):
++		t.Fatal("model request was not cancelled")
++	}
++	select {
++	case res := <-finished:
++		require(res, 502, "")
++	case <-time.After(time.Second):
++		t.Fatal("gateway did not finish the cancelled request")
++	}
++	checkRefund()
++	waitForCancel.Store(false)
++	fail.Store(false)
++	before, _ := model.GetUserQuota(500, true)
++	require(edit("200", render), 200, "b64_json")
++	require(request("POST", middleware.WorkspaceImagePath, secret, strings.Repeat("Z", 43), render), 401, "workspace_ai_ticket_invalid")
++	fail.Store(true)
++	require(edit("200", render), 502, "")
++	for i := 0; i < 100; i++ {
++		after, _ := model.GetUserQuota(500, true)
++		other, _ := model.GetUserQuota(501, true)
++		if before-after == 25000 && imageCalls.Load() == 2 && other == 0 {
++			return
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	t.Fatal("incorrect image charge, retry or refund")
++}

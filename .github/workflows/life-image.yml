@@ -1,0 +1,66 @@
+name: Build Parallel Life gateway
+on:
+  push:
+    branches: [release/parallel-life-20261215]
+    paths: ['releases/v0.13.2-pkce.16-life.1/**', '.github/workflows/life-image.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'ixiaoyy/parallellines-new-api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      VERSION: v0.13.2-pkce.16-life.1
+      BASE: v0.13.2-pkce.16-loginfix.7-models62.2-reasoning-console-recovery-signup.1
+      CGO_ENABLED: '0'
+      GOEXPERIMENT: greenteagc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and patch the published signup source
+        run: |
+          set -euo pipefail
+          mkdir -p source artifacts dist
+          curl -fsSL --connect-timeout 12 --max-time 120 --retry 2 "https://github.com/ixiaoyy/parallellines-new-api/releases/download/$BASE/new-api-$BASE-corresponding-source.tar.gz" -o base.tar.gz
+          echo "01743db9688a4fe8553c4dfdae69fbcc74ade149ca4e8d1ece7106003d14b8cf  base.tar.gz" | sha256sum -c -
+          tar xzf base.tar.gz --strip-components=1 -C source
+          git apply --directory=source "releases/$VERSION/workspace-image.patch"
+          echo "Release revision: $GITHUB_SHA" >> source/DEPLOYED_BUILD.md
+          tar czf "artifacts/new-api-$VERSION-corresponding-source.tar.gz" --transform="s/^source/new-api-$VERSION-corresponding-source/" source
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.1'
+          cache-dependency-path: source/go.sum
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Test native billing and build exact binary
+        run: |
+          set -euo pipefail
+          cd source
+          go test -mod=readonly ./router -run '^TestWorkspaceAINativeWallet$' -count=1 -timeout=90s
+          (cd web; bun install --frozen-lockfile; DISABLE_ESLINT_PLUGIN=true VITE_REACT_APP_VERSION="$VERSION" bun run build)
+          grep -qrl "parallellines-new-api/releases/tag/$VERSION" web/dist/assets
+          go build -buildvcs=false -mod=readonly -ldflags "-s -w -X github.com/QuantumNous/new-api/common.Version=$VERSION" -o ../dist/new-api-linux-amd64 .
+          test "$(VERSION='' ../dist/new-api-linux-amd64 --version)" = "$VERSION"
+      - uses: docker/setup-buildx-action@v3
+      - name: Export immutable off-host image and corresponding source
+        run: |
+          set -euo pipefail
+          mkdir context
+          cp -r dist Dockerfile.runtime context/
+          printf '\nENV WORKSPACE_IMAGE_ENABLED=true\n' >> context/Dockerfile.runtime
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false -f context/Dockerfile.runtime \
+            --label "org.opencontainers.image.source=https://github.com/ixiaoyy/parallellines-new-api" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.version=$VERSION" \
+            -t "ghcr.io/ixiaoyy/parallellines-new-api:$VERSION" --output=type=oci,dest=artifacts/life.oci.tar context
+          sha256sum dist/new-api-linux-amd64 | cut -d' ' -f1 > artifacts/binary.sha256
+          cd artifacts
+          sha256sum * > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: life-${{ github.sha }}
+          path: artifacts
+          retention-days: 7

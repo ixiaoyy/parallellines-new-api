@@ -1,0 +1,155 @@
+diff --git a/middleware/workspace_image.go b/middleware/workspace_image.go
+--- a/middleware/workspace_image.go
++++ b/middleware/workspace_image.go
+@@ -18,13 +18,14 @@
+ const WorkspaceImageQuota = "workspace_image_quota"
+ 
+ type workspaceEdit struct {
+-	Quote  bool   `json:"quote"`
+-	Quota  int    `json:"quota"`
+-	Prompt string `json:"prompt"`
+-	JPEG   string `json:"jpeg"`
++	Quote     bool   `json:"quote"`
++	Quota     int    `json:"quota"`
++	Prompt    string `json:"prompt"`
++	Reference string `json:"reference"`
++	JPEG      string `json:"jpeg"`
+ }
+ 
+-// workspaceImageForm 仅转换已限长的单图指令；原始 JSON 仍用于票据校验。报价不接收照片。
++// workspaceImageForm 仅转换一张照片和可选的专属形象；原始 JSON 仍用于票据校验。报价不接收照片。
+ func workspaceImageForm(c *gin.Context, body []byte) ([]byte, string, error) {
+ 	var edit workspaceEdit
+ 	if err := common.DecodeStrictJSON(bytes.NewReader(body), &edit); err != nil {
+@@ -33,27 +34,21 @@
+ 	var buf bytes.Buffer
+ 	w := multipart.NewWriter(&buf)
+ 	if edit.Quote {
+-		if edit.Quota != 0 || edit.Prompt != "" || edit.JPEG != "" {
++		if edit.Quota != 0 || edit.Prompt != "" || edit.JPEG != "" || edit.Reference != "" {
+ 			return nil, "", http.ErrNotSupported
+ 		}
+ 	} else {
+ 		if edit.Quota <= 0 || len(edit.Prompt) > 8192 || strings.TrimSpace(edit.Prompt) == "" {
+ 			return nil, "", http.ErrNotSupported
+ 		}
+-		raw, err := base64.StdEncoding.Strict().DecodeString(edit.JPEG)
+-		if err != nil || len(raw) > 256*1024 {
+-			return nil, "", http.ErrNotSupported
+-		}
+-		config, err := jpeg.DecodeConfig(bytes.NewReader(raw))
+-		if err != nil || config.Width > 1600 || config.Height > 1600 {
+-			return nil, "", http.ErrNotSupported
+-		}
+-		file, err := w.CreateFormFile("image", "portrait.jpg")
+-		if err != nil {
++		// 第一个文件始终是新照片；第二个只用于保持动物身份，不增加出图数。
++		if err := writeLifeJPEG(w, "portrait.jpg", edit.JPEG, 256*1024, 1600); err != nil {
+ 			return nil, "", err
+ 		}
+-		if _, err = file.Write(raw); err != nil {
+-			return nil, "", err
++		if edit.Reference != "" {
++			if err := writeLifeJPEG(w, "reference.jpg", edit.Reference, 64*1024, 640); err != nil {
++				return nil, "", err
++			}
+ 		}
+ 	}
+ 	for name, value := range map[string]string{"model": WorkspaceImageModel, "n": "1", "size": "1024x1024", "quality": "medium", "output_format": "png", "prompt": edit.Prompt} {
+@@ -68,6 +63,24 @@
+ 	return buf.Bytes(), w.FormDataContentType(), nil
+ }
+ 
++// writeLifeJPEG 校验指定角色的 JPEG 体积和长边，将原始字节顺序写入同名图片字段。
++func writeLifeJPEG(w *multipart.Writer, filename, encoded string, limit, side int) error {
++	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
++	if err != nil || len(raw) > limit {
++		return http.ErrNotSupported
++	}
++	config, err := jpeg.DecodeConfig(bytes.NewReader(raw))
++	if err != nil || config.Width > side || config.Height > side {
++		return http.ErrNotSupported
++	}
++	file, err := w.CreateFormFile("image", filename)
++	if err != nil {
++		return err
++	}
++	_, err = file.Write(raw)
++	return err
++}
++
+ // WorkspaceImageLimit 在原生 TokenAuth 后仅授权该次图片请求，不扩展已存凭据或聊天白名单。
+ func WorkspaceImageLimit(c *gin.Context) {
+ 	v, _ := c.Get(workspaceAIIdentityKey)
+diff --git a/router/workspace_ai_integration_test.go b/router/workspace_ai_integration_test.go
+--- a/router/workspace_ai_integration_test.go
++++ b/router/workspace_ai_integration_test.go
+@@ -97,7 +97,15 @@
+ 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		if r.URL.Path == "/v1/images/edits" {
+ 			imageCalls.Add(1)
+-			if r.Header.Get("Authorization") != "Bearer fixture-model-key" || r.Header.Get("X-Workspace-AI-Ticket") != "" || r.FormValue("model") != "gpt-image-2.6-flare" || r.FormValue("quality") != "medium" || r.FormValue("output_format") != "png" || r.FormValue("size") != "1024x1024" || r.FormValue("n") != "1" || len(r.MultipartForm.File["image"]) != 1 {
++			if r.FormValue("prompt") == "paired" {
++				files := r.MultipartForm.File["image[]"]
++				if len(files) != 2 || files[0].Filename != "portrait.jpg" || files[1].Filename != "reference.jpg" || files[0].Size <= files[1].Size {
++					t.Error("invalid reference order")
++				}
++			} else if len(r.MultipartForm.File["image"]) != 1 {
++				t.Error("single photo changed")
++			}
++			if r.Header.Get("Authorization") != "Bearer fixture-model-key" || r.Header.Get("X-Workspace-AI-Ticket") != "" || r.FormValue("model") != "gpt-image-2.6-flare" || r.FormValue("quality") != "medium" || r.FormValue("output_format") != "png" || r.FormValue("size") != "1024x1024" || r.FormValue("n") != "1" {
+ 				t.Error("invalid image handoff")
+ 			}
+ 			w.Header().Set("Content-Type", "application/json")
+@@ -247,6 +255,13 @@
+ 	require(edit("200", quote), 200, `"quota":25000`)
+ 	require(edit("200", `{"quote":true,"model":"bad"}`), 400, "")
+ 	render := fmt.Sprintf(`{"quota":25000,"prompt":"cat","jpeg":"%s"}`, photo)
++	var ref bytes.Buffer
++	if err := jpeg.Encode(&ref, image.NewRGBA(image.Rect(0, 0, 128, 128)), nil); err != nil {
++		t.Fatal(err)
++	}
++	paired := fmt.Sprintf(`{"quota":25000,"prompt":"paired","jpeg":"%s","reference":"%s"}`, photo, base64.StdEncoding.EncodeToString(ref.Bytes()))
++	require(edit("200", `{"quote":true,"reference":"bad"}`), 400, "")
++	require(edit("200", strings.Replace(paired, base64.StdEncoding.EncodeToString(ref.Bytes()), photo, 1)), 400, "")
+ 	require(edit("200", strings.Replace(render, "25000", "24999", 1)), 409, "")
+ 	require(edit("201", render), 403, "insufficient_user_quota")
+ 	if imageCalls.Load() != 0 {
+@@ -338,13 +353,15 @@
+ 	fail.Store(false)
+ 	before, _ := model.GetUserQuota(500, true)
+ 	require(edit("200", render), 200, "b64_json")
++	require(edit("200", paired), 200, "b64_json")
+ 	require(request("POST", middleware.WorkspaceImagePath, secret, strings.Repeat("Z", 43), render), 401, "workspace_ai_ticket_invalid")
+ 	fail.Store(true)
+ 	require(edit("200", render), 502, "")
++	require(edit("200", paired), 502, "")
+ 	for i := 0; i < 100; i++ {
+ 		after, _ := model.GetUserQuota(500, true)
+ 		other, _ := model.GetUserQuota(501, true)
+-		if before-after == 25000 && imageCalls.Load() == 2 && other == 0 {
++		if before-after == 50000 && imageCalls.Load() == 4 && other == 0 {
+ 			return
+ 		}
+ 		time.Sleep(10 * time.Millisecond)
+diff --git a/web/src/components/layout/Footer.jsx b/web/src/components/layout/Footer.jsx
+--- a/web/src/components/layout/Footer.jsx
++++ b/web/src/components/layout/Footer.jsx
+@@ -248,7 +248,7 @@
+       {/* 对应源码入口独立于自定义页脚；未登录也可访问，原上游署名保持不变。 */}
+       <div className='px-6 pb-4 text-center text-sm'>
+         <a
+-          href='https://github.com/ixiaoyy/parallellines-new-api/releases/tag/v0.13.2-pkce.16-life.2'
++          href='https://github.com/ixiaoyy/parallellines-new-api/releases/tag/v0.13.2-pkce.16-life.3'
+           target='_blank'
+           rel='noopener noreferrer'
+           className='!text-semi-color-primary hover:underline'
+diff --git a/DEPLOYED_BUILD.md b/DEPLOYED_BUILD.md
+--- a/DEPLOYED_BUILD.md
++++ b/DEPLOYED_BUILD.md
+@@ -1,3 +1,3 @@
+ Base: v0.13.2-pkce.16-life.1 corresponding source.
+-Go 1.26.1, Bun 1.4.4, linux amd64. VITE_REACT_APP_VERSION=v0.13.2-pkce.16-life.2, DISABLE_ESLINT_PLUGIN=true.
+-Version and modifications: v0.13.2-pkce.16-life.2 / releases/v0.13.2-pkce.16-life.2/workspace-image.patch.
++Go 1.26.1, Bun 1.4.4, linux amd64. VITE_REACT_APP_VERSION=v0.13.2-pkce.16-life.3, DISABLE_ESLINT_PLUGIN=true.
++Apply releases/v0.13.2-pkce.16-life.2/workspace-image.patch first. Then apply: v0.13.2-pkce.16-life.3 / releases/v0.13.2-pkce.16-life.3/workspace-image.patch.

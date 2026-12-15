@@ -2,7 +2,7 @@ name: Build Parallel Life gateway
 on:
   push:
     branches: [release/parallel-life-20261215]
-    paths: ['releases/v0.13.2-pkce.16-life.2/**', '.github/workflows/life-image.yml']
+    paths: ['releases/v0.13.2-pkce.16-life.3/**', '.github/workflows/life-image.yml']
 permissions:
   contents: read
 jobs:
@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      VERSION: v0.13.2-pkce.16-life.2
+      VERSION: v0.13.2-pkce.16-life.3
       BASE: v0.13.2-pkce.16-life.1
       CGO_ENABLED: '0'
       GOEXPERIMENT: greenteagc
@@ -26,6 +26,7 @@ jobs:
           curl -fsSL --connect-timeout 12 --max-time 120 --retry 2 "https://github.com/ixiaoyy/parallellines-new-api/releases/download/$BASE/new-api-$BASE-corresponding-source.tar.gz" -o base.tar.gz
           echo "0c984a6da7537e653b732851dcd22cf63134f64c4ccf9524849c5e406954ae51  base.tar.gz" | sha256sum -c -
           tar xzf base.tar.gz --strip-components=1 -C source
+          git apply --directory=source "releases/v0.13.2-pkce.16-life.2/workspace-image.patch"
           git apply --directory=source "releases/$VERSION/workspace-image.patch"
           echo "Release revision: $GITHUB_SHA" >> source/DEPLOYED_BUILD.md
           tar czf "artifacts/new-api-$VERSION-corresponding-source.tar.gz" --transform="s/^source/new-api-$VERSION-corresponding-source/" source
@@ -95,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum -c SHA256SUMS
-          gh release create v0.13.2-pkce.16-life.2 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
-            --title 'Parallel Life: image model refresh' \
+          gh release create v0.13.2-pkce.16-life.3 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title 'Parallel Life: optional animal reference' \
             --notes 'Pinned linux amd64 build and corresponding source. Changes affect only the private image route. Publication does not establish deployment.' \
-            binary.sha256 life.oci.tar SHA256SUMS new-api-v0.13.2-pkce.16-life.2-corresponding-source.tar.gz
+            binary.sha256 life.oci.tar SHA256SUMS new-api-v0.13.2-pkce.16-life.3-corresponding-source.tar.gz

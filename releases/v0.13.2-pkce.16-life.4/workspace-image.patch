@@ -1,0 +1,207 @@
+diff --git a/middleware/workspace_image.go b/middleware/workspace_image.go
+--- a/middleware/workspace_image.go
++++ b/middleware/workspace_image.go
+@@ -14,6 +14,7 @@
+ )
+ 
+ const WorkspaceImagePath = "/workspace-ai/internal/v1/images/edits"
++const WorkspaceGenerationPath = "/workspace-ai/internal/v1/images/generations"
+ const WorkspaceImageModel = "gpt-image-2.6-flare"
+ const WorkspaceImageQuota = "workspace_image_quota"
+ 
+@@ -81,11 +82,33 @@
+ 	return err
+ }
+ 
++// workspaceGeneration 只接受单张文生图或空报价。不给调用方模型选择权，也不允许夹带参考图。
++func workspaceGeneration(c *gin.Context, body []byte) ([]byte, error) {
++	var input struct {
++		Quote  bool   `json:"quote"`
++		Quota  int    `json:"quota"`
++		Prompt string `json:"prompt"`
++	}
++	if err := common.DecodeStrictJSON(bytes.NewReader(body), &input); err != nil {
++		return nil, err
++	}
++	if input.Quote {
++		if input.Quota != 0 || input.Prompt != "" {
++			return nil, http.ErrNotSupported
++		}
++	} else if input.Quota <= 0 || len(input.Prompt) > 8192 || strings.TrimSpace(input.Prompt) == "" {
++		return nil, http.ErrNotSupported
++	}
++	c.Set(WorkspaceImageQuota, input.Quota)
++	return common.Marshal(gin.H{"model": WorkspaceImageModel, "size": "1024x1024", "quality": "medium", "output_format": "png", "n": 1, "prompt": input.Prompt})
++}
++
+ // WorkspaceImageLimit 在原生 TokenAuth 后仅授权该次图片请求，不扩展已存凭据或聊天白名单。
+ func WorkspaceImageLimit(c *gin.Context) {
+ 	v, _ := c.Get(workspaceAIIdentityKey)
+ 	identity, ok := v.(chatOAuthIdentity)
+-	if !ok || identity.userID != c.GetInt("id") || identity.tokenID != c.GetInt("token_id") || c.Request.URL.Path != "/v1/images/edits" {
++	if !ok || identity.userID != c.GetInt("id") || identity.tokenID != c.GetInt("token_id") ||
++		(c.Request.URL.Path != "/v1/images/edits" && c.Request.URL.Path != "/v1/images/generations") {
+ 		c.AbortWithStatus(http.StatusForbidden)
+ 		return
+ 	}
+diff --git a/middleware/workspace_ai.go b/middleware/workspace_ai.go
+--- a/middleware/workspace_ai.go
++++ b/middleware/workspace_ai.go
+@@ -143,7 +143,8 @@
+ 		return
+ 	}
+ 	imageEdit := c.Request.RequestURI == WorkspaceImagePath && os.Getenv("WORKSPACE_IMAGE_ENABLED") == "true"
+-	if (!imageEdit && c.Request.RequestURI != WorkspaceAIPath) || c.GetHeader("Content-Type") != "application/json" {
++	imageGeneration := c.Request.RequestURI == WorkspaceGenerationPath && os.Getenv("WORKSPACE_IMAGE_ENABLED") == "true"
++	if (!imageEdit && !imageGeneration && c.Request.RequestURI != WorkspaceAIPath) || c.GetHeader("Content-Type") != "application/json" {
+ 		c.AbortWithStatus(http.StatusBadRequest)
+ 		return
+ 	}
+@@ -157,6 +158,8 @@
+ 	limit := int64(workspaceMaxRequestBytes)
+ 	if imageEdit {
+ 		limit = 448 * 1024
++	} else if imageGeneration {
++		limit = 16 * 1024
+ 	}
+ 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
+ 	if err != nil || int64(len(body)) > limit {
+@@ -173,6 +176,13 @@
+ 			return
+ 		}
+ 		canonical, media, err = workspaceImageForm(c, body)
++	} else if imageGeneration {
++		path = "/v1/images/generations"
++		if !utf8.Valid(body) {
++			c.AbortWithStatus(http.StatusBadRequest)
++			return
++		}
++		canonical, err = workspaceGeneration(c, body)
+ 	} else {
+ 		var message workspaceRequest
+ 		if !utf8.Valid(body) || common.DecodeStrictJSON(bytes.NewReader(body), &message) != nil ||
+diff --git a/router/relay-router.go b/router/relay-router.go
+--- a/router/relay-router.go
++++ b/router/relay-router.go
+@@ -22,11 +22,13 @@
+ 		middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+ 			controller.Relay(c, types.RelayFormatOpenAI)
+ 		})
+-	router.POST(middleware.WorkspaceImagePath, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(),
+-		middleware.WorkspaceAIAuth, middleware.TokenAuth(), middleware.WorkspaceImageLimit, middleware.WorkspaceWalletOnly,
+-		middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+-			controller.Relay(c, types.RelayFormatOpenAIImage)
+-		})
++	for _, path := range []string{middleware.WorkspaceImagePath, middleware.WorkspaceGenerationPath} {
++		router.POST(path, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(),
++			middleware.WorkspaceAIAuth, middleware.TokenAuth(), middleware.WorkspaceImageLimit, middleware.WorkspaceWalletOnly,
++			middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
++				controller.Relay(c, types.RelayFormatOpenAIImage)
++			})
++	}
+ 	// https://platform.openai.com/docs/api-reference/introduction
+ 	modelsRouter := router.Group("/v1/models")
+ 	modelsRouter.Use(middleware.RouteTag("relay"))
+diff --git a/relay/image_handler.go b/relay/image_handler.go
+--- a/relay/image_handler.go
++++ b/relay/image_handler.go
+@@ -81,7 +81,7 @@
+ 				}
+ 			}
+ 
+-			if common.DebugEnabled {
++			if _, privateImage := common.GetContextKey(c, constant.ContextKeyWorkspaceAIIdentity); common.DebugEnabled && !privateImage {
+ 				logger.LogDebug(c, fmt.Sprintf("image request body: %s", string(jsonData)))
+ 			}
+ 			requestBody = bytes.NewBuffer(jsonData)
+diff --git a/router/workspace_ai_integration_test.go b/router/workspace_ai_integration_test.go
+--- a/router/workspace_ai_integration_test.go
++++ b/router/workspace_ai_integration_test.go
+@@ -95,6 +95,25 @@
+ 	var waitForCancel atomic.Bool
+ 	started, disconnected := make(chan struct{}), make(chan struct{})
+ 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/v1/images/generations" {
++			imageCalls.Add(1)
++			var input struct {
++				Model, Prompt, Size, Quality string
++				Output                       string `json:"output_format"`
++				N                            int
++			}
++			body, err := io.ReadAll(r.Body)
++			if err != nil || common.Unmarshal(body, &input) != nil || input.Model != "gpt-image-2.6-flare" || input.Quality != "medium" || input.Output != "png" || input.N != 1 || input.Size != "1024x1024" || input.Prompt != "portrait" || r.Header.Get("Authorization") != "Bearer fixture-model-key" || r.Header.Get("X-Workspace-AI-Ticket") != "" || r.Header.Get("Cookie") != "" {
++				t.Error("invalid text-to-image handoff")
++			}
++			w.Header().Set("Content-Type", "application/json")
++			if fail.Load() {
++				io.WriteString(w, `{"data":[]}`)
++				return
++			}
++			fmt.Fprintf(w, `{"data":[{"b64_json":"%s"}]}`, photo)
++			return
++		}
+ 		if r.URL.Path == "/v1/images/edits" {
+ 			imageCalls.Add(1)
+ 			if r.FormValue("prompt") == "paired" {
+@@ -251,6 +270,10 @@
+ 	}
+ 	t.Setenv("WORKSPACE_IMAGE_ENABLED", "false")
+ 	require(edit("200", quote), 400, "")
++	generate := func(sub, body string) *httptest.ResponseRecorder {
++		return request("POST", middleware.WorkspaceGenerationPath, secret, issue('Y', sub, body, ""), body)
++	}
++	require(generate("200", quote), 400, "")
+ 	t.Setenv("WORKSPACE_IMAGE_ENABLED", "true")
+ 	require(edit("200", quote), 200, `"quota":25000`)
+ 	require(edit("200", `{"quote":true,"model":"bad"}`), 400, "")
+@@ -264,6 +287,13 @@
+ 	require(edit("200", strings.Replace(paired, base64.StdEncoding.EncodeToString(ref.Bytes()), photo, 1)), 400, "")
+ 	require(edit("200", strings.Replace(render, "25000", "24999", 1)), 409, "")
+ 	require(edit("201", render), 403, "insufficient_user_quota")
++	require(generate("200", quote), 200, `"quota":25000`)
++	portrait := `{"quota":25000,"prompt":"portrait"}`
++	require(generate("200", render), 413, "")
++	require(generate("200", `{"quota":25000,"prompt":"portrait","jpeg":"AA=="}`), 400, "")
++	require(generate("200", `{"quota":25000,"prompt":"portrait","model":"other"}`), 400, "")
++	require(generate("200", strings.Replace(portrait, "25000", "999", 1)), 409, "")
++	require(generate("201", portrait), 403, "insufficient_user_quota")
+ 	if imageCalls.Load() != 0 {
+ 		t.Fatal("unexpected image call")
+ 	}
+@@ -358,10 +388,14 @@
+ 	fail.Store(true)
+ 	require(edit("200", render), 502, "")
+ 	require(edit("200", paired), 502, "")
++	require(generate("200", portrait), 502, "")
++	fail.Store(false)
++	require(generate("200", portrait), 200, "b64_json")
++	require(request("POST", middleware.WorkspaceGenerationPath, secret, strings.Repeat("Y", 43), portrait), 401, "workspace_ai_ticket_invalid")
+ 	for i := 0; i < 100; i++ {
+ 		after, _ := model.GetUserQuota(500, true)
+ 		other, _ := model.GetUserQuota(501, true)
+-		if before-after == 50000 && imageCalls.Load() == 4 && other == 0 {
++		if before-after == 75000 && imageCalls.Load() == 6 && other == 0 {
+ 			return
+ 		}
+ 		time.Sleep(10 * time.Millisecond)
+diff --git a/web/src/components/layout/Footer.jsx b/web/src/components/layout/Footer.jsx
+--- a/web/src/components/layout/Footer.jsx
++++ b/web/src/components/layout/Footer.jsx
+@@ -248,7 +248,7 @@
+       {/* 对应源码入口独立于自定义页脚；未登录也可访问，原上游署名保持不变。 */}
+       <div className='px-6 pb-4 text-center text-sm'>
+         <a
+-          href='https://github.com/ixiaoyy/parallellines-new-api/releases/tag/v0.13.2-pkce.16-life.3'
++          href='https://github.com/ixiaoyy/parallellines-new-api/releases/tag/v0.13.2-pkce.16-life.4'
+           target='_blank'
+           rel='noopener noreferrer'
+           className='!text-semi-color-primary hover:underline'
+diff --git a/DEPLOYED_BUILD.md b/DEPLOYED_BUILD.md
+--- a/DEPLOYED_BUILD.md
++++ b/DEPLOYED_BUILD.md
+@@ -1,3 +1,3 @@
+ Base: v0.13.2-pkce.16-life.1 corresponding source.
+-Go 1.26.1, Bun 1.4.4, linux amd64. VITE_REACT_APP_VERSION=v0.13.2-pkce.16-life.3, DISABLE_ESLINT_PLUGIN=true.
+-Apply releases/v0.13.2-pkce.16-life.2/workspace-image.patch first. Then apply: v0.13.2-pkce.16-life.3 / releases/v0.13.2-pkce.16-life.3/workspace-image.patch.
++Go 1.26.1, Bun 1.4.4, linux amd64. VITE_REACT_APP_VERSION=v0.13.2-pkce.16-life.4, DISABLE_ESLINT_PLUGIN=true.
++Apply releases/v0.13.2-pkce.16-life.2/workspace-image.patch, then life.3 and life.4 workspace-image.patch in order.

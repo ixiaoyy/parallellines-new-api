@@ -2,7 +2,7 @@ name: Build Parallel Life gateway
 on:
   push:
     branches: [release/parallel-life-20261215]
-    paths: ['releases/v0.13.2-pkce.16-life.1/**', '.github/workflows/life-image.yml']
+    paths: ['releases/v0.13.2-pkce.16-life.2/**', '.github/workflows/life-image.yml']
 permissions:
   contents: read
 jobs:
@@ -11,20 +11,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      VERSION: v0.13.2-pkce.16-life.1
-      BASE: v0.13.2-pkce.16-loginfix.7-models62.2-reasoning-console-recovery-signup.1
+      VERSION: v0.13.2-pkce.16-life.2
+      BASE: v0.13.2-pkce.16-life.1
       CGO_ENABLED: '0'
       GOEXPERIMENT: greenteagc
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify and patch the published signup source
+      - name: Verify and patch the published life.1 source
         run: |
           set -euo pipefail
           mkdir -p source artifacts dist
           curl -fsSL --connect-timeout 12 --max-time 120 --retry 2 "https://github.com/ixiaoyy/parallellines-new-api/releases/download/$BASE/new-api-$BASE-corresponding-source.tar.gz" -o base.tar.gz
-          echo "01743db9688a4fe8553c4dfdae69fbcc74ade149ca4e8d1ece7106003d14b8cf  base.tar.gz" | sha256sum -c -
+          echo "0c984a6da7537e653b732851dcd22cf63134f64c4ccf9524849c5e406954ae51  base.tar.gz" | sha256sum -c -
           tar xzf base.tar.gz --strip-components=1 -C source
           git apply --directory=source "releases/$VERSION/workspace-image.patch"
           echo "Release revision: $GITHUB_SHA" >> source/DEPLOYED_BUILD.md
@@ -58,9 +58,44 @@ jobs:
             -t "ghcr.io/ixiaoyy/parallellines-new-api:$VERSION" --output=type=oci,dest=artifacts/life.oci.tar context
           sha256sum dist/new-api-linux-amd64 | cut -d' ' -f1 > artifacts/binary.sha256
           cd artifacts
+          python3 - <<'PY'
+          import json, tarfile
+          with tarfile.open("life.oci.tar") as archive:
+              index=json.load(archive.extractfile("index.json"))
+              assert len(index["manifests"])==1
+              digest=index["manifests"][0]["digest"]
+              manifest=json.load(archive.extractfile("blobs/"+digest.replace(":","/")))
+              print("LIFE_MANIFEST",digest,manifest["config"]["digest"])
+          PY
+          cat binary.sha256
           sha256sum * > SHA256SUMS
+          cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: life-${{ github.sha }}
           path: artifacts
           retention-days: 7
+  publish:
+    needs: build
+    if: github.repository == 'ixiaoyy/parallellines-new-api' && github.ref == 'refs/heads/release/parallel-life-20261215'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: life-${{ github.sha }}
+          path: verified
+      - name: Publish verified immutable build and source at the exact release revision
+        working-directory: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          gh release create v0.13.2-pkce.16-life.2 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title 'Parallel Life: image model refresh' \
+            --notes 'Pinned linux amd64 build and corresponding source. Changes affect only the private image route. Publication does not establish deployment.' \
+            binary.sha256 life.oci.tar SHA256SUMS new-api-v0.13.2-pkce.16-life.2-corresponding-source.tar.gz

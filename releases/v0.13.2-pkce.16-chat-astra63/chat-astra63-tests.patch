@@ -1,0 +1,53 @@
+--- a/router/oauth_relay_integration_test.go
++++ b/router/oauth_relay_integration_test.go
+@@ -79,11 +79,11 @@
+ 		}
+ 	}
+ 	upstream := "https://synthetic-upstream.test"
+-	channel := model.Channel{Id: 701, Type: constant.ChannelTypeOpenAI, Name: "synthetic-only", Key: "synthetic-channel-key", Status: common.ChannelStatusEnabled, BaseURL: &upstream, Models: model.OAuthRelayModelLimits + ",gpt-6.2-sol,gpt-6.2-astra", Group: "default,fixture-group"}
++	channel := model.Channel{Id: 701, Type: constant.ChannelTypeOpenAI, Name: "synthetic-only", Key: "synthetic-channel-key", Status: common.ChannelStatusEnabled, BaseURL: &upstream, Models: model.OAuthRelayModelLimits + ",gpt-6.2-sol,gpt-6.2-astra,gpt-6.3-astra", Group: "default,fixture-group"}
+ 	if err := model.DB.Create(&channel).Error; err != nil {
+ 		t.Fatal(err)
+ 	}
+-	for _, name := range append(strings.Split(model.OAuthRelayModelLimits, ","), "gpt-6.2-sol", "gpt-6.2-astra", "unapproved-model") {
++	for _, name := range append(strings.Split(model.OAuthRelayModelLimits, ","), "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "unapproved-model") {
+ 		if err := model.DB.Create(&model.Ability{Group: "default", Model: name, ChannelId: channel.Id, Enabled: true}).Error; err != nil {
+ 			t.Fatal(err)
+ 		}
+@@ -96,7 +96,7 @@
+ 			t.Fatal(err)
+ 		}
+ 	}
+-	if err := ratio_setting.UpdateModelPriceByJSONString(`{"gpt-6-luna":0.001,"gpt-6.1-terra":0.001,"gpt-6.1-sol":0.001,"gpt-6.2-sol":0.002,"gpt-6.2-astra":0.008}`); err != nil {
++	if err := ratio_setting.UpdateModelPriceByJSONString(`{"gpt-6-luna":0.001,"gpt-6.1-terra":0.001,"gpt-6.1-sol":0.001,"gpt-6.2-sol":0.002,"gpt-6.2-astra":0.008,"gpt-6.3-astra":0.008}`); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	userinfoCalls, forbiddenCalls := 0, 0
+@@ -180,7 +180,7 @@
+ 			sub string
+ 			ids []string
+ 		}{
+-			{"fixture-zero", []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"}},
++			{"fixture-zero", []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"}},
+ 			{"fixture-other", []string{"gpt-6.1-terra"}},
+ 		} {
+ 			res := request("GET", "/oauth-relay/v1/models", tc.sub, "")
+@@ -220,6 +220,7 @@
+ 			{"/chat/completions", `{"model":"gpt-6-luna","messages":[{"role":"user","content":"synthetic"}]}`},
+ 			{"/responses", `{"model":"gpt-6-luna","input":"synthetic"}`},
+ 			{"/responses", `{"model":"gpt-6.2-astra","input":"synthetic"}`},
++			{"/responses", `{"model":"gpt-6.3-astra","input":"synthetic"}`},
+ 			{"/responses", `{"model":"gpt-6.2-sol","input":"synthetic"}`},
+ 		} {
+ 			res := request("POST", "/oauth-relay/v1"+tc.path, "fixture-zero", tc.body)
+--- a/service/openai_standard_billing_test.go
++++ b/service/openai_standard_billing_test.go
+@@ -42,6 +42,8 @@
+ 		{"gpt-6.2-sol", 4000, 500, 1000, 1000, 1000, 10275},
+ 		{"gpt-6.2-astra", 4000, 500, 1000, 1000, 1000, 41100},
+ 		{"gpt-6.2-astra", 300000, 100000, 0, 0, 1000, 1670000},
++		{"gpt-6.3-astra", 4000, 500, 1000, 1000, 1000, 41100},
++		{"gpt-6.3-astra", 300000, 100000, 0, 0, 1000, 1670000},
+ 		{"gpt-6.1-sol", 2000, 0, 0, 0, 1000, 7000},
+ 		{"gpt-6.1-sol", 2000, 1000, 0, 0, 1000, 6050},
+ 		{"gpt-6.1-sol", 2000, 500, 1000, 0, 1000, 6775},

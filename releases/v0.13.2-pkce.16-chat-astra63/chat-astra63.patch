@@ -1,0 +1,83 @@
+--- a/model/oauth_relay.go
++++ b/model/oauth_relay.go
+@@ -19,7 +19,9 @@
+ // 新模型只扩展 Chat 请求权限，持久凭据仍使用上面的旧三模型契约。
+ const ChatSolModel = "gpt-6.2-sol"
+ const ChatAstraModel = "gpt-6.2-astra"
+-const OAuthRelayChatModelLimits = "gpt-6-luna,gpt-6.1-terra," + ChatSolModel + "," + ChatAstraModel + "," + constant.ChatFreeModel
++// 旧 Astra 仍参与发现，供 Chat 继续识别历史会话；新建对话的旧选项由 Chat 隐藏。
++const ChatAstra63Model = "gpt-6.3-astra"
++const OAuthRelayChatModelLimits = "gpt-6-luna,gpt-6.1-terra," + ChatSolModel + "," + ChatAstraModel + "," + ChatAstra63Model + "," + constant.ChatFreeModel
+ const OAuthRelayUserInfoURL = "https://pingxingxian.space/auth/oidc/me"
+ 
+ var (
+--- a/middleware/oauth_relay.go
++++ b/middleware/oauth_relay.go
+@@ -225,7 +225,7 @@
+ 		}
+ 		for _, allowed := range strings.Split(model.OAuthRelayChatModelLimits, ",") {
+ 			if request.Model == allowed {
+-				if request.Model == model.ChatSolModel || request.Model == model.ChatAstraModel || request.Model == constant.ChatFreeModel {
++				if request.Model == model.ChatSolModel || request.Model == model.ChatAstraModel || request.Model == model.ChatAstra63Model || request.Model == constant.ChatFreeModel {
+ 					if request.Model == constant.ChatFreeModel && os.Getenv("CHAT_OPENROUTER_FREE_ENABLED") != "true" {
+ 						chatOAuthAbort(c, 403, "Chat free model is disabled")
+ 						return
+@@ -237,7 +237,7 @@
+ 						chatOAuthAbort(c, 401, "Verified Chat authorization is required")
+ 						return
+ 					}
+-					// 仅放行已认证请求选中的模型；付费 Sol 不进入免费计费分支。
++					// 仅放行已认证请求选中的模型；付费模型不进入免费计费分支。
+ 					common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{request.Model: true})
+ 				}
+ 				if request.Model == constant.ChatFreeModel {
+--- a/controller/pricing_standard.go
++++ b/controller/pricing_standard.go
+@@ -112,7 +112,7 @@
+ 	var rows []standardPricingChannel
+ 	if err := model.DB.Table("abilities").Select("abilities.model, channels.type AS channel_type, channels.status, channels.base_url, channels.model_mapping, channels.setting, channels.settings, channels.param_override, channels.header_override").
+ 		Joins("JOIN channels ON channels.id = abilities.channel_id").
+-		Where("abilities.enabled = ? AND abilities.model IN ?", true, []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", model.ChatSolModel, model.ChatAstraModel}).Scan(&rows).Error; err != nil {
++		Where("abilities.enabled = ? AND abilities.model IN ?", true, []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", model.ChatSolModel, model.ChatAstraModel, model.ChatAstra63Model}).Scan(&rows).Error; err != nil {
+ 		return nil, err
+ 	}
+ 	return applyOpenAIStandardPricing(pricing, rows, service.OpenAIStandardPolicyConfigured(), model_setting.GetGlobalSettings().PassThroughRequestEnabled), nil
+--- a/service/openai_standard_billing.go
++++ b/service/openai_standard_billing.go
+@@ -22,7 +22,8 @@
+ // account's contract or actual invoice. Prices are USD per million tokens.
+ // Sources checked 2026-12-07: developers.openai.com/api/docs/pricing and the
+ // gpt-6-luna, gpt-6.1-terra, gpt-6.1-sol and GPT-6.2 model pages and prompt-caching guide.
+-const OpenAIStandardPolicyVersion = "openai-standard-2026-12-07"
++// 官方 GPT-6.3 Astra 模型页（2026-12-16 核对）确认标准文本费率沿用 6.2 Astra。
++const OpenAIStandardPolicyVersion = "openai-standard-2026-12-16"
+ const OpenAIStandardUsageErrorCode types.ErrorCode = "openai_standard_usage_unsettled"
+ 
+ type OpenAIStandardPricingInfo struct {
+@@ -47,7 +48,7 @@
+ 	if !ok {
+ 		return OpenAIStandardPricingInfo{}, false
+ 	}
+-	return OpenAIStandardPricingInfo{PolicyVersion: OpenAIStandardPolicyVersion, Source: "https://developers.openai.com/api/docs/pricing", CheckedDate: "2026-12-07", Currency: "USD", Unit: "per_1000000_tokens", Input: input, Output: input * 5, CacheRead: cache, CacheWrite30m: input * 1.25, CacheWrite12h: input * 2.5, LongContextThreshold: 272000, LongInputMultiplier: 2, LongOutputMultiplier: 1.5, QuotaPolicyNotProviderInvoice: true}, true
++	return OpenAIStandardPricingInfo{PolicyVersion: OpenAIStandardPolicyVersion, Source: "https://developers.openai.com/api/docs/pricing", CheckedDate: "2026-12-16", Currency: "USD", Unit: "per_1000000_tokens", Input: input, Output: input * 5, CacheRead: cache, CacheWrite30m: input * 1.25, CacheWrite12h: input * 2.5, LongContextThreshold: 272000, LongInputMultiplier: 2, LongOutputMultiplier: 1.5, QuotaPolicyNotProviderInvoice: true}, true
+ }
+ 
+ func OpenAIStandardPolicyConfigured() bool {
+@@ -56,7 +57,7 @@
+ 
+ func OpenAIStandardModel(model string) bool {
+ 	switch model {
+-	case "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra":
++	case "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra":
+ 		return true
+ 	}
+ 	return false
+@@ -85,7 +86,7 @@
+ 		return .10, .01, true
+ 	case "gpt-6.1-terra":
+ 		return 1, .05, true
+-	case "gpt-6.2-astra":
++	case "gpt-6.2-astra", "gpt-6.3-astra":
+ 		return 8, .40, true
+ 	case "gpt-6.1-sol", "gpt-6.2-sol":
+ 		return 2, .10, true

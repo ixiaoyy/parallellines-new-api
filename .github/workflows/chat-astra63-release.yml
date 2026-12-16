@@ -1,0 +1,117 @@
+name: Build Chat Astra 6.3 gateway
+on:
+  push:
+    branches: [release/chat-astra63-20261216]
+    paths: ['releases/v0.13.2-pkce.16-chat-astra63/**', '.github/workflows/chat-astra63-release.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'ixiaoyy/parallellines-new-api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      VERSION: v0.13.2-pkce.16-chat-astra63
+      BASE: v0.13.2-pkce.16-life.4
+      CGO_ENABLED: '0'
+      GOEXPERIMENT: greenteagc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the Chat-only patch to the pinned live gateway source
+        run: |
+          set -euo pipefail
+          mkdir -p source artifacts dist
+          curl -fsSL --connect-timeout 12 --max-time 120 --retry 2 "https://github.com/ixiaoyy/parallellines-new-api/releases/download/$BASE/new-api-$BASE-corresponding-source.tar.gz" -o base.tar.gz
+          echo "e6ec5cf8211243f27262f1a56ae319702a9021d69f7a5424e89055c960b25e20  base.tar.gz" | sha256sum -c -
+          tar xzf base.tar.gz --strip-components=1 -C source
+          git apply --directory=source "releases/$VERSION/chat-astra63.patch"
+          # 只在确认原页脚指向当前基线后更新链接，保留原许可、署名和运行配置。
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          path = Path('source/web/src/components/layout/Footer.jsx')
+          source = path.read_text()
+          base = 'parallellines-new-api/releases/tag/' + os.environ['BASE']
+          assert source.count(base) == 1
+          path.write_text(source.replace(base, 'parallellines-new-api/releases/tag/' + os.environ['VERSION']))
+          PY
+          printf '\nRelease revision: %s\n' "$GITHUB_SHA" >> source/DEPLOYED_BUILD.md
+          tar czf "artifacts/new-api-$VERSION-corresponding-source.tar.gz" --transform="s/^source/new-api-$VERSION-corresponding-source/" source
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.1'
+          cache-dependency-path: source/go.sum
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Build and verify the effective release
+        run: |
+          set -euo pipefail
+          cd source
+          (cd web; bun install --frozen-lockfile; DISABLE_ESLINT_PLUGIN=true VITE_REACT_APP_VERSION="$VERSION" bun run build)
+          grep -qrl "parallellines-new-api/releases/tag/$VERSION" web/dist/assets
+          go build -buildvcs=false -mod=readonly -ldflags "-s -w -X github.com/QuantumNous/new-api/common.Version=$VERSION" -o ../dist/new-api-linux-amd64 .
+          test "$(VERSION='' ../dist/new-api-linux-amd64 --version)" = "$VERSION"
+      - uses: docker/setup-buildx-action@v3
+      - name: Export the immutable OCI image and receipt
+        run: |
+          set -euo pipefail
+          mkdir context
+          cp -r dist Dockerfile.runtime context/
+          # 保留 life.4 已生效的图片能力，不修改私网入口或渠道。
+          printf '\nENV WORKSPACE_IMAGE_ENABLED=true\n' >> context/Dockerfile.runtime
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false -f context/Dockerfile.runtime \
+            --label "org.opencontainers.image.source=https://github.com/ixiaoyy/parallellines-new-api" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.version=$VERSION" \
+            -t "ghcr.io/ixiaoyy/parallellines-new-api:$VERSION" --output=type=oci,dest=artifacts/chat-astra63.oci.tar context
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os, tarfile
+          root = Path('artifacts')
+          def digest(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f, 'sha256').hexdigest()
+          version = os.environ['VERSION']
+          archive = root / 'chat-astra63.oci.tar'
+          with tarfile.open(archive) as tar:
+              index = json.load(tar.extractfile('index.json'))
+              assert len(index['manifests']) == 1
+              manifest = index['manifests'][0]['digest']
+              image = json.load(tar.extractfile('blobs/sha256/' + manifest.split(':')[1]))['config']['digest']
+          receipt = dict(version=version, revision=os.environ['GITHUB_SHA'], image=image, manifest=manifest,
+                         archive_sha256=digest(archive), binary_sha256=digest(Path('dist/new-api-linux-amd64')),
+                         source_sha256=digest(root / f'new-api-{version}-corresponding-source.tar.gz'))
+          (root / 'build.json').write_text(json.dumps(receipt, sort_keys=True) + '\n')
+          print(receipt)
+          PY
+          (cd artifacts; sha256sum * > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chat-astra63-${{ github.sha }}
+          path: artifacts
+          retention-days: 7
+  publish:
+    needs: build
+    if: github.repository == 'ixiaoyy/parallellines-new-api' && github.ref == 'refs/heads/release/chat-astra63-20261216'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: chat-astra63-${{ github.sha }}
+          path: verified
+      - name: Publish matching binary image and source
+        working-directory: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          gh release create v0.13.2-pkce.16-chat-astra63 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title 'Chat GPT-6.3 Astra gateway' --notes 'Exact corresponding source for the GPT-6.3 Astra gateway. Publication does not establish deployment.' \
+            build.json chat-astra63.oci.tar SHA256SUMS new-api-v0.13.2-pkce.16-chat-astra63-corresponding-source.tar.gz

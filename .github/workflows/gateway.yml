@@ -1,0 +1,182 @@
+name: Gateway components
+on:
+  workflow_dispatch:
+    inputs:
+      publish_candidate:
+        description: Publish both components and corresponding source for bootstrap (no activation)
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'patches/gateway/**'
+      - 'patches/externalweb/**'
+      - 'scripts/prepare-external-web.py'
+      - 'Dockerfile.runtime'
+      - '.github/workflows/gateway.yml'
+
+permissions:
+  contents: read
+concurrency:
+  group: gateway-components-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'ixiaoyy/parallellines-new-api' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      web: ${{ steps.scope.outputs.web }}
+      server: ${{ steps.scope.outputs.server }}
+      artifact: ${{ steps.delivery.outputs.artifact-id }}
+    env:
+      BASE: v0.13.2-pkce.16-chat-astra63
+      VERSION: v0.13.2-pkce.16-split-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select components from the push
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # 初次手动准备同时交付两项；日常发布只编译命中的组件。
+          web=true; server=true
+          if [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            [[ "$BEFORE" =~ ^[a-f0-9]{40}$ ]]
+            timeout 45 git fetch --no-tags --depth=1 origin "$BEFORE"
+            changed() {
+              local rc=0
+              git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "$@" || rc=$?
+              case "$rc" in 0) echo false;; 1) echo true;; *) exit "$rc";; esac
+            }
+            common=(scripts/prepare-external-web.py .github/workflows/gateway.yml)
+            web=$(changed patches/gateway/web "${common[@]}")
+            server=$(changed patches/gateway/server patches/externalweb Dockerfile.runtime "${common[@]}")
+          fi
+          [[ "$web" == true || "$server" == true ]]
+          printf 'web=%s\nserver=%s\n' "$web" "$server" >> "$GITHUB_OUTPUT"
+      - name: Prepare pinned source and archive before compilation
+        run: |
+          set -euo pipefail
+          curl -fsSL --connect-timeout 10 --max-time 120 --retry 2 --retry-max-time 200 \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$BASE/new-api-$BASE-corresponding-source.tar.gz" -o base.tar.gz
+          python3 -B scripts/prepare-external-web.py base.tar.gz "$RUNNER_TEMP/prepared" "$GITHUB_SHA"
+          mkdir artifacts dist
+          # setup-go 的缓存输入限工作区；源码仍在隔离目录中，避免 git apply 误用外层仓库。
+          cp "$RUNNER_TEMP/prepared/source/go.sum" dist/gateway.go.sum
+          tar -C "$RUNNER_TEMP/prepared" -czf artifacts/source.tar.gz source
+      - uses: actions/setup-go@v5
+        if: steps.scope.outputs.server == 'true'
+        with:
+          go-version: '1.26.1'
+          cache-dependency-path: dist/gateway.go.sum
+      - uses: docker/setup-buildx-action@v3
+        if: steps.scope.outputs.server == 'true'
+      - name: Compile the gateway without a frontend tree
+        if: steps.scope.outputs.server == 'true'
+        env:
+          CGO_ENABLED: '0'
+          GOEXPERIMENT: greenteagc
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/prepared/source"
+          test ! -e web/dist
+          go build -buildvcs=false -mod=readonly -ldflags "-s -w -X github.com/QuantumNous/new-api/common.Version=$VERSION" -o "$GITHUB_WORKSPACE/dist/new-api-linux-amd64" .
+          cd "$GITHUB_WORKSPACE"
+          test "$(VERSION='' dist/new-api-linux-amd64 --version)" = "$VERSION"
+          mkdir context
+          cp -r dist Dockerfile.runtime context/
+          printf '\nENV WORKSPACE_IMAGE_ENABLED=true\n' >> context/Dockerfile.runtime
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false -f context/Dockerfile.runtime \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.version=$VERSION" \
+            -t "ghcr.io/$GITHUB_REPOSITORY:$VERSION" --output=type=oci,dest=artifacts/gateway.oci.tar context
+          python3 - <<'PY'
+          import hashlib,json,os,tarfile
+          from pathlib import Path
+          def digest(path):
+              with open(path,'rb') as f:
+                  return hashlib.file_digest(f,'sha256').hexdigest()
+          with tarfile.open('artifacts/gateway.oci.tar') as tar:
+              manifest, = json.load(tar.extractfile('index.json'))['manifests']
+              image = json.load(tar.extractfile('blobs/sha256/'+manifest['digest'].split(':')[1]))['config']['digest']
+          record = dict(version=os.environ['VERSION'],revision=os.environ['GITHUB_SHA'],image=image,
+                        manifest=manifest['digest'],archive_sha256=digest('artifacts/gateway.oci.tar'),
+                        source_sha256=digest('artifacts/source.tar.gz'),binary_sha256=digest('dist/new-api-linux-amd64'))
+          Path('artifacts/build.json').write_text(json.dumps(record,sort_keys=True)+'\n')
+          PY
+      - uses: oven-sh/setup-bun@v2
+        if: steps.scope.outputs.web == 'true'
+        with:
+          bun-version: '1.4.4'
+      - name: Build the browser package once and verify its release layout
+        if: steps.scope.outputs.web == 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/prepared/source/web"
+          bun install --frozen-lockfile
+          DISABLE_ESLINT_PLUGIN=true VITE_REACT_APP_VERSION="$VERSION" bun run build
+          grep -qrl "parallellines-new-api/releases/tag/gateway-$GITHUB_SHA" dist/assets
+          printf '\n<!--gateway-ui:%s-->\n' "$GITHUB_SHA" >> dist/index.html
+          (cd dist; find . -type f ! -name '*.map' -printf '%P\0' | tar --null -czf "$GITHUB_WORKSPACE/artifacts/web.tar.gz" -T -)
+          cd "$GITHUB_WORKSPACE"
+          python3 - <<'PY'
+          import os,runpy,tempfile
+          from pathlib import Path
+          ops=runpy.run_path('deploy/release-web.py')
+          archive=Path('artifacts/web.tar.gz')
+          with tempfile.TemporaryDirectory() as site:
+              target=ops['stage'](Path(site),archive,ops['digest'](archive),os.environ['GITHUB_SHA'])
+              ops['read_inventory'](target)
+          PY
+      - run: cd artifacts && sha256sum * > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        id: delivery
+        with:
+          name: gateway-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: >-
+      (github.event_name == 'push' && vars.NEWAPI_WEB_AUTO_DEPLOY == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_candidate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: delivery
+      - name: Publish matching source and component files
+        working-directory: delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          gh release create "gateway-$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --latest=false --notes 'Gateway components with corresponding source.' *
+      - name: Dispatch the exact components from this push
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.NEWAPI_WORKFLOW_DISPATCH_TOKEN }}
+          WEB: ${{ needs.build.outputs.web }}
+          SERVER: ${{ needs.build.outputs.server }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          digest=''; receipt=''
+          if [[ "$WEB" == true ]]; then digest=$(sha256sum delivery/web.tar.gz | cut -d' ' -f1); fi
+          if [[ "$SERVER" == true ]]; then receipt=$(sha256sum delivery/build.json | cut -d' ' -f1); fi
+          timeout 30 gh workflow run gateway-web.yml --repo ixiaoyy/ParallelLines --ref main \
+            -f revision="$GITHUB_SHA" -f digest="$digest" -f receipt_sha="$receipt" -f source_run="$GITHUB_RUN_ID"

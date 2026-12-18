@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+import hashlib
 import importlib.util
 import json
 import os
@@ -19,6 +20,12 @@ SPEC.loader.exec_module(PREFLIGHT)
 BLOCK = PREFLIGHT.Blocked
 require = PREFLIGHT.require
 PIN = r'[a-z0-9][a-z0-9./:_-]{0,199}@sha256:[a-f0-9]{64}'
+CI_IMAGE_REPOSITORY = 'ghcr.io/ixiaoyy/parallellines-new-api'
+CI_RECEIPT_FIELDS = {
+    'version': PREFLIGHT.VERSION, 'revision': r'[a-f0-9]{40}',
+    'image': PREFLIGHT.IMAGE_ID, 'manifest': PREFLIGHT.IMAGE_ID,
+    'archive_sha256': PREFLIGHT.HASH, 'binary_sha256': PREFLIGHT.HASH, 'source_sha256': PREFLIGHT.HASH,
+}
 
 
 def read_small(path, limit=8192):
@@ -31,6 +38,21 @@ def read_small(path, limit=8192):
 def overlay(reference):
     require(PREFLIGHT.match(reference, PIN), 'digest_pinned_image_required')
     return f'services:\n  newapi:\n    image: "{reference}"\n'.encode('ascii')
+
+
+def verify_ci_receipt(target, reference, payload, expected_receipt_sha, expected_source_sha):
+    """CI 投递核对发布包、源码与目标镜像。摘要由调用方从可信发布元数据传入。"""
+    require(PREFLIGHT.match(expected_receipt_sha, PREFLIGHT.HASH) and
+            PREFLIGHT.match(expected_source_sha, PREFLIGHT.HASH), 'invalid_ci_release_digests')
+    require(hashlib.sha256(payload).hexdigest() == expected_receipt_sha, 'ci_build_receipt_changed')
+    receipt = json.loads(payload)
+    require(PREFLIGHT.validate_fields(receipt, CI_RECEIPT_FIELDS), 'invalid_ci_build_receipt')
+    require(receipt['source_sha256'] == expected_source_sha, 'ci_corresponding_source_changed')
+    # Registry manifest、OCI 配置与容器运行版本是不同证据；原运行核验仍独立执行。
+    require(reference == f"{CI_IMAGE_REPOSITORY}@{receipt['manifest']}" and
+            target['image'] in (receipt['image'], receipt['manifest']), 'ci_target_image_changed')
+    require(all(target[key] == receipt[key] for key in ('revision', 'version', 'binary_sha256')),
+            'ci_target_build_changed')
 
 
 def verify_models(current, proposed, reference):
@@ -161,13 +183,22 @@ def main():
     parser.add_argument('plan', type=Path)
     parser.add_argument('--image-override', type=Path)
     parser.add_argument('--image-ref', help='Exact locally staged repository@sha256:digest')
+    parser.add_argument('--ci-build-receipt', type=Path, help='Verified GitHub producer build.json')
+    parser.add_argument('--ci-receipt-sha256', help='Trusted published digest for build.json')
+    parser.add_argument('--ci-source-sha256', help='Trusted published digest for the corresponding source archive')
     parser.add_argument('--apply', action='store_true', help='Activate after all prechecks')
     args = parser.parse_args()
     if bool(args.image_override) != bool(args.image_ref) or (args.apply and not args.image_override):
         parser.error('pass both image identity and overlay for verification or activation')
+    ci_inputs = (args.ci_build_receipt, args.ci_receipt_sha256, args.ci_source_sha256)
+    if any(value is not None for value in ci_inputs) and not (all(ci_inputs) and args.image_ref):
+        parser.error('CI delivery requires the image and all three CI receipt inputs')
     host = Host()
     try:
         plan = json.loads(read_small(args.plan))
+        if args.ci_build_receipt:
+            verify_ci_receipt(plan['target'], args.image_ref, read_small(args.ci_build_receipt),
+                              args.ci_receipt_sha256, args.ci_source_sha256)
         if args.image_override:
             require(os.environ.get('COMPOSE_PATH_SEPARATOR', ':') == ':',
                     'explicit_absolute_compose_chain_required')

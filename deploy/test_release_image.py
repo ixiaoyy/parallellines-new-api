@@ -1,6 +1,7 @@
 """Verify the release entry's write boundary with simulated Compose and a fake private overlay."""
 
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -133,6 +134,37 @@ class ReleaseTests(unittest.TestCase):
                 self.run_release(apply=True)
         self.assertTrue(self.host.started)
         self.assertEqual(sum(cmd[0] == 'up' for cmd in self.host.calls), 1)
+
+
+class CiDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.receipt = {
+            'version': 'v0.13.2-pkce.16-test', 'revision': 'a' * 40,
+            'binary_sha256': 'b' * 64, 'archive_sha256': 'c' * 64, 'source_sha256': 'd' * 64,
+            'image': 'sha256:' + 'e' * 64, 'manifest': 'sha256:' + 'f' * 64,
+        }
+        self.payload = json.dumps(self.receipt).encode()
+        self.digest = hashlib.sha256(self.payload).hexdigest()
+        self.target = {key: self.receipt[key] for key in ('version', 'revision', 'binary_sha256', 'image')}
+        self.target['runtime_version'] = 'v0.13.2-pkce.16-baseline'
+        self.reference = MODULE.CI_IMAGE_REPOSITORY + '@' + self.receipt['manifest']
+
+    def test_ci_package_matches_exact_source_and_image_without_conflating_runtime_version(self):
+        for native_image in (self.receipt['image'], self.receipt['manifest']):
+            self.target['image'] = native_image
+            MODULE.verify_ci_receipt(self.target, self.reference, self.payload, self.digest, 'd' * 64)
+
+    def test_ci_package_rejects_changed_build_receipt_source_or_revision(self):
+        for changes, reason in (
+            ({'expected_receipt_sha': '0' * 64}, 'ci_build_receipt_changed'),
+            ({'expected_source_sha': '0' * 64}, 'ci_corresponding_source_changed'),
+            ({'reference': self.reference[:-1] + '0'}, 'ci_target_image_changed'),
+            ({'target': {**self.target, 'revision': '0' * 40}}, 'ci_target_build_changed'),
+        ):
+            args = dict(target=self.target, reference=self.reference, payload=self.payload,
+                        expected_receipt_sha=self.digest, expected_source_sha='d' * 64)
+            with self.subTest(reason=reason), self.assertRaisesRegex(MODULE.BLOCK, '^' + reason + '$'):
+                MODULE.verify_ci_receipt(**(args | changes))
 
 
 if __name__ == '__main__':

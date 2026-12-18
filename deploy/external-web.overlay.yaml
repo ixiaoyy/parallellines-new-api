@@ -1,0 +1,10 @@
+# 挂载固定父目录；入口文件在宿主机原子替换，不能单独绑定到旧文件的 inode。
+services:
+  newapi:
+    volumes:
+      - type: bind
+        source: /data/services/parallellines-new-api/web
+        target: /srv/newapi-web
+        read_only: true
+        bind:
+          create_host_path: false

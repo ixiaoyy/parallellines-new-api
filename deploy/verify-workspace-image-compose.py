@@ -20,12 +20,9 @@ BASE_FILES = (
     RELEASES / "parallellines-flux-one-click-20261119/newapi/compose.flux-pkce12.override.yaml",
     RELEASES / "parallellines-flux-room-model-20261119/newapi/compose.flux-pkce13.override.yaml",
     RELEASES / "parallellines-tavern-sakana-20261119/newapi/compose.sakana-pkce14.override.yaml",
-    RELEASES / ("parallellines-tavern-sakana-20261119/newapi/private/traffic-analytics-20261126/"
-                "traffic-analytics-api.overlay.yaml"),
 )
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}\Z")
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
-TRAFFIC = "https://pingxingxian.space/traffic-collector.v1.js"
 DATA = "/data/candidates/pl-official-candidate-20261030/newapi"
 TARGET = "parallellines-newapi:v0.13.2-pkce.16"
 
@@ -96,11 +93,9 @@ def verify_models(base, candidate):
     """只允许镜像标识、禁止拉取及关闭 AI；保留其余服务、字段和环境引用。"""
     old = base["services"]["newapi"]
     env = old["environment"]
-    require(
-        env.get("UMAMI_SCRIPT_URL") == TRAFFIC
-        and env.get("UMAMI_WEBSITE_ID") in {"api", "${API_TRAFFIC_SITE_ID:-}"},
-        "traffic_overlay_missing",
-    )
+    # 模型网关不参与六站访问统计，旧基线不得再把已退役的采集脚本带回网页。
+    require(not env.get("UMAMI_SCRIPT_URL") and not env.get("UMAMI_WEBSITE_ID"),
+            "traffic_overlay_still_active")
     require(env.get("WORKSPACE_AI_ENABLED", "false") != "true", "workspace_ai_already_enabled")
     proposed = dict(old, image=TARGET, pull_policy="never")
     proposed["environment"] = {**env, "WORKSPACE_AI_ENABLED": "false"}
@@ -127,8 +122,7 @@ def check_release(expected, revision):
         "candidate_image_provenance_mismatch",
     )
     require(
-        os.environ.get("API_TRAFFIC_SITE_ID") == "api"
-        and all(name in os.environ for name in (
+        all(name in os.environ for name in (
             "FLUX_RELEASE_ISSUER", "FLUX_RELEASE_BOT", "FLUX_SAKANA_BOT_BEARER",
         )),
         "run_from_existing_official_credential_entry",

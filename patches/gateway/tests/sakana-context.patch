@@ -1,0 +1,57 @@
+diff --git a/controller/tavern_flux_native_test.go b/controller/tavern_flux_native_test.go
+--- a/controller/tavern_flux_native_test.go
++++ b/controller/tavern_flux_native_test.go
+@@ -134,10 +134,14 @@
+ 		return u.Quota
+ 	}
+ 	call("$stream", input[:len(input)-1]+`,"stream":true}`, http.StatusBadRequest)
++	// JSON 封装后的字节上限，未知字段、尾随 JSON 和空授权不可混为普通请求。
++	call("$too-big", input+strings.Repeat(" ", 32769-len(input)), http.StatusRequestEntityTooLarge)
++	call("$extra", input+"{}", http.StatusBadRequest)
++	call("$null", input[:len(input)-1]+`,"summary_payer":null}`, http.StatusBadRequest)
+ 	if requests != 0 {
+ 		t.Fatal("disallowed request reached the fixture provider")
+ 	}
+-	if output := call("$success", input, http.StatusOK); !strings.Contains(output, `"content":"meow"`) || payerQuota(501) != 990 || payerQuota(502) != 1000 {
++	if output := call("$success", input+strings.Repeat(" ", 32768-len(input)), http.StatusOK); !strings.Contains(output, `"content":"meow"`) || payerQuota(501) != 990 || payerQuota(502) != 1000 {
+ 		t.Fatal("successful response did not charge precisely the inviter")
+ 	}
+ 	call("$success", input, http.StatusConflict)
+@@ -450,6 +454,28 @@
+ 	if flux := admin("/model-options", scope+"}", http.StatusOK); !strings.Contains(flux, `"selected_model_id":"gpt-6.1-terra"`) {
+ 		t.Fatal(flux)
+ 	}
++	// 复用原生模拟渠道和两个真实的测试钱包，独立核验摘要失败退款及一次性结算。
++	admin("/set-model", sakanaScope+`,"expected_model_id":"gpt-6.2-sol","model_id":"gpt-6-luna"}`, http.StatusOK)
++	summary := input[:len(input)-1] + `,"summary_payer":"@pl_503:matrix.pingxingxian.space"}`
++	call("$no-parent", summary, http.StatusForbidden)
++	call("$both-roles", strings.ReplaceAll(summary, "pl_503", "pl_501"), http.StatusForbidden)
++	bot = fluxBot
++	call("$both-roles", strings.ReplaceAll(summary, "pl_503", "pl_501"), http.StatusForbidden)
++	bot = sakanaBot
++	call("$both-roles", strings.ReplaceAll(summary, `"max_tokens":8`, `"max_tokens":300`), http.StatusBadRequest)
++	call("$both-roles", summary, http.StatusOK)
++	call("$both-roles", summary, http.StatusConflict)
++	if payerQuota(503) != 960 || upstreamLimits[len(upstreamLimits)-1] != 8 {
++		t.Fatal("summary counted twice or charged at the wrong output limit")
++	}
++	call("$refund", input, http.StatusOK)
++	upstreamCode = http.StatusTooManyRequests
++	call("$refund", summary, http.StatusBadGateway)
++	call("$refund", summary, http.StatusConflict)
++	upstreamCode = http.StatusOK
++	if payerQuota(503) != 950 {
++		t.Fatal("failed summary was not refunded")
++	}
+ 	if err := model.RevokeTavernFluxGrant(db, sakana["intent_id"], 503); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -457,7 +483,7 @@
+ 	call("$sakana-after-revoke", input, http.StatusForbidden)
+ 	bot = fluxBot
+ 	call("$flux-after-sakana-revoke", input, http.StatusOK)
+-	if payerQuota(501) != 920 || payerQuota(503) != 970 {
++	if payerQuota(501) != 920 || payerQuota(503) != 950 {
+ 		t.Fatal("revoking Sakana interfered with Flux")
+ 	}
+ }

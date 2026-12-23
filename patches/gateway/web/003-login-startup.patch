@@ -1,0 +1,99 @@
+diff --git a/web/src/components/auth/OAuth2Callback.jsx b/web/src/components/auth/OAuth2Callback.jsx
+--- a/web/src/components/auth/OAuth2Callback.jsx
++++ b/web/src/components/auth/OAuth2Callback.jsx
+@@ -92,4 +92,14 @@
+       return;
+     }
++    // 平行线回调必须先确认当前登录模式，否则会误用旧返回路径并重试一次性授权码。
++    if (props.type === 'pingxingxian' && !statusState?.status) {
++      // 复用布局的状态请求；不可用时结束等待，不在配置未知时提交授权码。
++      const deadline = window.setTimeout(() => {
++        hasExecuted.current = true;
++        showError(t('Failed to load status'));
++        window.location.replace('/login?unified_error=1');
++      }, 8000);
++      return () => window.clearTimeout(deadline);
++    }
+     hasExecuted.current = true;
+ 
+@@ -100,10 +110,10 @@
+     if (!code) {
+       showError(t('未获取到授权码'));
+-      navigate('/console/personal');
++      navigate(unified && props.type === 'pingxingxian' ? '/login?unified_error=1' : '/console/personal');
+       return;
+     }
+ 
+     sendCode(code, state);
+-  }, []);
++  }, [statusState?.status]);
+ 
+   return <Loading />;
+diff --git a/web/src/components/layout/PageLayout.jsx b/web/src/components/layout/PageLayout.jsx
+--- a/web/src/components/layout/PageLayout.jsx
++++ b/web/src/components/layout/PageLayout.jsx
+@@ -40,6 +40,7 @@
+ import { StatusContext } from '../../context/Status';
+ import { useLocation } from 'react-router-dom';
+ import { normalizeLanguage } from '../../i18n/language';
++import { takeLoginStatus } from '../../login-entry';
+ const { Sider, Content, Header } = Layout;
+ 
+ const PageLayout = () => {
+@@ -89,8 +90,8 @@
+ 
+   const loadStatus = async () => {
+     try {
+-      const res = await API.get('/api/status');
+-      const { success, data } = res.data;
++      const startupStatus = await takeLoginStatus();
++      const { success, data } = startupStatus ?? (await API.get('/api/status')).data;
+       if (success) {
+         statusDispatch({ type: 'set', payload: data });
+         setStatusData(data);
+diff --git a/web/src/login-entry.js b/web/src/login-entry.js
+new file mode 100644
+--- /dev/null
++++ b/web/src/login-entry.js
+@@ -0,0 +1,32 @@
++let startup;
++
++/** 匿名直接访问登录页时才预读状态；SPA 导航、账户回跳和独立 API 地址不改。 */
++function isFreshLoginPage() {
++  try {
++    return /^\/login\/?$/.test(location.pathname) && !location.search && !location.hash && window === window.top &&
++      !import.meta.env.VITE_REACT_APP_SERVER_URL && typeof AbortSignal.timeout === 'function' &&
++      !localStorage.getItem('user') && !sessionStorage.getItem('pl-root-recovery');
++  } catch { return false; } // 保留原生入口处理禁用存储或不支持预读的浏览器。
++}
++
++/** 原布局只消费一次预读结果；切换页面、已有账号或再次挂载按原路径请求。 */
++export function takeLoginStatus() {
++  const pending = startup;
++  startup = undefined;
++  return isFreshLoginPage() ? pending : null;
++}
++
++// 仅下载当前页面的代码；展示哪种登录方式仍由原路由根据服务端开关判断。
++if (location.pathname === '/') {
++  void import('./pages/Home').catch(() => { /* 原路由处理加载失败。 */ });
++} else if (/^\/oauth\/pingxingxian\/?$/.test(location.pathname)) {
++  // 与原布局读取配置并行下载回调代码，不在预加载阶段读取或提交授权码。
++  void import('./components/auth/OAuth2Callback').catch(() => { /* 原路由处理加载失败。 */ });
++} else if (isFreshLoginPage()) {
++  // 只预读匿名公开开关，失败时由原布局重新请求并报告错误，不预取任何私有会话。
++  startup = fetch('/api/status', {
++    credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(3000),
++    headers: { 'New-API-User': '-1', 'Cache-Control': 'no-store' },
++  }).then(response => response.ok ? response.json() : null).catch(() => null);
++  void import('./components/auth/MainUnifiedLogin').catch(() => { /* 原路由处理加载失败。 */ });
++}
+diff --git a/web/src/index.jsx b/web/src/index.jsx
+--- a/web/src/index.jsx
++++ b/web/src/index.jsx
+@@ -20,3 +20,5 @@
++// 保留原控制台的静态依赖图，其他页面无需多等一次入口分块下载。
++import './login-entry';
+ import React from 'react';
+ import ReactDOM from 'react-dom/client';
+ import { BrowserRouter } from 'react-router-dom';

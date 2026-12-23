@@ -114,6 +114,8 @@ jobs:
           bun-version: '1.4.4'
       - name: Build the browser package once and verify its release layout
         if: steps.scope.outputs.web == 'true'
+        env:
+          VITE_UMAMI_ANALYTICS_ENABLED: ${{ vars.VITE_UMAMI_ANALYTICS_ENABLED || 'false' }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/prepared/source/web"

@@ -1,0 +1,68 @@
+diff --git a/router/workspace_ai_integration_test.go b/router/workspace_ai_integration_test.go
+--- a/router/workspace_ai_integration_test.go
++++ b/router/workspace_ai_integration_test.go
+@@ -95,6 +95,24 @@
+ 	var waitForCancel atomic.Bool
+ 	started, disconnected := make(chan struct{}), make(chan struct{})
+ 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/v1/images/generations" {
++			imageCalls.Add(1)
++			var input struct {
++				Model, Prompt, Size string
++				N                   int
++			}
++			body, err := io.ReadAll(r.Body)
++			if err != nil || common.Unmarshal(body, &input) != nil || input.Model != "pl-life-image" || input.N != 1 || input.Size != "1024x1024" || input.Prompt != "portrait" || r.Header.Get("Authorization") != "Bearer fixture-model-key" || r.Header.Get("X-Workspace-AI-Ticket") != "" || r.Header.Get("Cookie") != "" {
++				t.Error("invalid text-to-image handoff")
++			}
++			w.Header().Set("Content-Type", "application/json")
++			if fail.Load() {
++				io.WriteString(w, `{"data":[]}`)
++				return
++			}
++			fmt.Fprintf(w, `{"data":[{"b64_json":"%s"}]}`, photo)
++			return
++		}
+ 		if r.URL.Path == "/v1/images/edits" {
+ 			imageCalls.Add(1)
+ 			if r.Header.Get("Authorization") != "Bearer fixture-model-key" || r.Header.Get("X-Workspace-AI-Ticket") != "" || r.FormValue("model") != "pl-life-image" || r.FormValue("n") != "1" || len(r.MultipartForm.File["image"]) != 1 {
+@@ -243,12 +261,23 @@
+ 	}
+ 	t.Setenv("WORKSPACE_IMAGE_ENABLED", "false")
+ 	require(edit("200", quote), 400, "")
++	generate := func(sub, body string) *httptest.ResponseRecorder {
++		return request("POST", middleware.WorkspaceGenerationPath, secret, issue('Y', sub, body, ""), body)
++	}
++	require(generate("200", quote), 400, "")
+ 	t.Setenv("WORKSPACE_IMAGE_ENABLED", "true")
+ 	require(edit("200", quote), 200, `"quota":1000`)
+ 	require(edit("200", `{"quote":true,"model":"bad"}`), 400, "")
+ 	render := fmt.Sprintf(`{"quota":1000,"prompt":"cat","jpeg":"%s"}`, photo)
+ 	require(edit("200", strings.Replace(render, "1000", "999", 1)), 409, "")
+ 	require(edit("201", render), 403, "insufficient_user_quota")
++	require(generate("200", quote), 200, `"quota":1000`)
++	portrait := `{"quota":1000,"prompt":"portrait"}`
++	require(generate("200", render), 413, "")
++	require(generate("200", `{"quota":1000,"prompt":"portrait","jpeg":"AA=="}`), 400, "")
++	require(generate("200", `{"quota":1000,"prompt":"portrait","model":"other"}`), 400, "")
++	require(generate("200", strings.Replace(portrait, "1000", "999", 1)), 409, "")
++	require(generate("201", portrait), 403, "insufficient_user_quota")
+ 	if imageCalls.Load() != 0 {
+ 		t.Fatal("unexpected image call")
+ 	}
+@@ -341,10 +370,14 @@
+ 	require(request("POST", middleware.WorkspaceImagePath, secret, strings.Repeat("Z", 43), render), 401, "workspace_ai_ticket_invalid")
+ 	fail.Store(true)
+ 	require(edit("200", render), 502, "")
++	require(generate("200", portrait), 502, "")
++	fail.Store(false)
++	require(generate("200", portrait), 200, "b64_json")
++	require(request("POST", middleware.WorkspaceGenerationPath, secret, strings.Repeat("Y", 43), portrait), 401, "workspace_ai_ticket_invalid")
+ 	for i := 0; i < 100; i++ {
+ 		after, _ := model.GetUserQuota(500, true)
+ 		other, _ := model.GetUserQuota(501, true)
+-		if before-after == 1000 && imageCalls.Load() == 2 && other == 0 {
++		if before-after == 2000 && imageCalls.Load() == 4 && other == 0 {
+ 			return
+ 		}
+ 		time.Sleep(10 * time.Millisecond)

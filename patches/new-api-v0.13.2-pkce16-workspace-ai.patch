@@ -465,3 +465,119 @@ diff --git a/router/relay-router.go b/router/relay-router.go
  	// https://platform.openai.com/docs/api-reference/introduction
  	modelsRouter := router.Group("/v1/models")
  	modelsRouter.Use(middleware.RouteTag("relay"))
+diff --git a/controller/tavern_flux_native.go b/controller/tavern_flux_native.go
+--- a/controller/tavern_flux_native.go
++++ b/controller/tavern_flux_native.go
+@@ -34,6 +34,7 @@
+ 
+ const fluxMaxOutputTokens = 384
+ const fluxMaxResponseBytes = 256 * 1024
++const fluxMaxReplyTextBytes = 16384
+ 
+ var fluxNativeHTTP = &http.Client{
+ 	Timeout: 65 * time.Second,
+@@ -178,8 +179,80 @@
+ 	return service.TavernFluxNativeTextQuota(c, info, usage)
+ }
+ 
++// fluxNativeReplyShape 只提取有限的响应结构和计数，用于排查被拒绝的上游响应。
++func fluxNativeReplyShape(raw []byte) string {
++	var envelope struct {
++		Choices json.RawMessage `json:"choices"`
++		Usage   struct {
++			CompletionTokens json.RawMessage `json:"completion_tokens"`
++		} `json:"usage"`
++	}
++	if common.Unmarshal(raw, &envelope) != nil || common.GetJsonType(raw) != "object" {
++		return "response_shape=invalid_envelope"
++	}
++	var choices []struct {
++		FinishReason json.RawMessage `json:"finish_reason"`
++		Message      json.RawMessage `json:"message"`
++	}
++	tokens := "unknown"
++	var count int
++	if common.GetJsonType(envelope.Usage.CompletionTokens) == "number" &&
++		common.Unmarshal(envelope.Usage.CompletionTokens, &count) == nil && count >= 0 {
++		tokens = strconv.Itoa(count)
++	}
++	if common.GetJsonType(envelope.Choices) != "array" || common.Unmarshal(envelope.Choices, &choices) != nil {
++		return fmt.Sprintf("choices_type=%s completion_tokens=%s", common.GetJsonType(envelope.Choices), tokens)
++	}
++	shape := fmt.Sprintf("choices=%d completion_tokens=%s", len(choices), tokens)
++	if len(choices) != 1 {
++		return shape
++	}
++
++	choice := choices[0]
++	finish := "other"
++	var reason string
++	if len(choice.FinishReason) == 0 {
++		finish = "missing"
++	} else if common.Unmarshal(choice.FinishReason, &reason) == nil {
++		switch reason {
++		case "":
++			finish = "empty_or_null"
++		case "stop", "length", "content_filter", "tool_calls", "function_call":
++			finish = reason
++		}
++	}
++	shape += fmt.Sprintf(" finish_reason=%s message_type=%s", finish, common.GetJsonType(choice.Message))
++	var message map[string]json.RawMessage
++	if common.GetJsonType(choice.Message) != "object" || common.Unmarshal(choice.Message, &message) != nil {
++		return shape
++	}
++	content := message["content"]
++	state := common.GetJsonType(content)
++	switch state {
++	case "unknown":
++		state = "missing"
++	case "string":
++		var value string
++		_ = common.Unmarshal(content, &value) // 已从合法 JSON 对象中取出的字符串。
++		switch {
++		case value == "":
++			state = "empty"
++		case strings.TrimSpace(value) == "":
++			state = "blank"
++		case len(value) > fluxMaxReplyTextBytes:
++			state = "oversized"
++		default:
++			state = "text"
++		}
++	}
++	return shape + fmt.Sprintf(" content=%s reasoning=%t tools=%t refusal=%t", state,
++		!fluxEmptyJSON(message["reasoning_content"]) || !fluxEmptyJSON(message["reasoning"]),
++		!fluxEmptyJSON(message["tool_calls"]) || !fluxEmptyJSON(message["function_call"]),
++		!fluxEmptyJSON(message["refusal"]))
++}
++
+ // fluxNativeCompletion 只发一次受限纯文本调用；候选正文只在本函数缓冲，未结算不写响应。
+-func fluxNativeCompletion(c *gin.Context, provider *fluxChannel, input *fluxModelInput, inputBound, outputBound int) (*fluxModelOutput, *dto.OpenAIStandardUsage, int, error) {
++func fluxNativeCompletion(c *gin.Context, provider *fluxChannel, input *fluxModelInput, inputBound, outputBound int) (_ *fluxModelOutput, _ *dto.OpenAIStandardUsage, _ int, replyErr error) {
+ 	if provider.info.OpenAIStandardPolicy != "" {
+ 		// 原厂模型使用原生 Chat Completion 上限字段，避免使用旧的 max_tokens 形式。
+ 		input.MaxTokens = nil
+@@ -213,6 +286,13 @@
+ 	if err != nil || len(raw) > fluxMaxResponseBytes {
+ 		return nil, nil, response.StatusCode, errors.New("flux_model_reply_unreadable")
+ 	}
++	// 只有读完有界响应且校验失败时才补充结构日志；不改变拒绝条件或返回内容。
++	defer func() {
++		if replyErr != nil {
++			logger.LogWarn(c, fmt.Sprintf("tavern_flux_reply_shape code=%s provider_status=%d response_bytes=%d %s",
++				replyErr.Error(), response.StatusCode, len(raw), fluxNativeReplyShape(raw)))
++		}
++	}()
+ 	var result fluxModelOutput
+ 	if json.Unmarshal(raw, &result) != nil || result.ID == "" || len(result.ID) > 256 || result.Object != "chat.completion" ||
+ 		result.Model != input.Model || result.ServiceTier != "" && result.ServiceTier != "default" || !fluxEmptyJSON(result.Error) ||
+@@ -221,7 +301,7 @@
+ 	}
+ 	choice := result.Choices[0]
+ 	if choice.Index != 0 || choice.Message.Role != "assistant" || strings.TrimSpace(choice.Message.Content) == "" ||
+-		len(choice.Message.Content) > 16384 || choice.FinishReason != "stop" && choice.FinishReason != "length" ||
++		len(choice.Message.Content) > fluxMaxReplyTextBytes || choice.FinishReason != "stop" && choice.FinishReason != "length" ||
+ 		!fluxEmptyJSON(choice.Message.ToolCalls) || !fluxEmptyJSON(choice.Message.FunctionCall) {
+ 		return nil, nil, response.StatusCode, errors.New("flux_model_plain_text_reply_required")
+ 	}

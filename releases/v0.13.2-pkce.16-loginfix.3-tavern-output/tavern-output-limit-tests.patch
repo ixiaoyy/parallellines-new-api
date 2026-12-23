@@ -1,0 +1,294 @@
+diff --git a/controller/tavern_flux_native_test.go b/controller/tavern_flux_native_test.go
+--- a/controller/tavern_flux_native_test.go
++++ b/controller/tavern_flux_native_test.go
+@@ -100,6 +100,7 @@
+ 	group := r.Group("/api/tavern-flux/intents", TavernFluxAvailable(), TavernFluxServiceAuth(true))
+ 	group.POST("/model-options", TavernFluxModelOptions)
+ 	group.POST("/set-model", SetTavernFluxModel)
++	group.POST("/output-limit", TavernFluxOutputLimit)
+ 	group.POST("/invite", ConfirmTavernFluxOneClick)
+ 	group.POST("/:id/activate", ActivateTavernFluxIntent)
+ 	input := `{"model":"fixture-model","messages":[{"role":"system","content":"Role"},{"role":"user","content":"Hi"}],"max_tokens":8}`
+@@ -266,6 +267,7 @@
+ 	}
+ 	editBody := scope + `,"expected_model_id":"gpt-6-luna","model_id":"gpt-6.1-terra"}`
+ 	var upstreamModels []string
++	var upstreamLimits []int
+ 	var upstreamCode = http.StatusOK
+ 	fluxNativeHTTP = &http.Client{Transport: fluxFixtureTransport(func(req *http.Request) (*http.Response, error) {
+ 		var msg fluxModelInput
+@@ -273,6 +275,14 @@
+ 			t.Fatal(err)
+ 		}
+ 		upstreamModels = append(upstreamModels, msg.Model)
++		limit := msg.MaxTokens
++		if msg.MaxCompletionTokens != nil {
++			limit = msg.MaxCompletionTokens
++		}
++		if limit == nil {
++			t.Fatal("no upstream output limit")
++		}
++		upstreamLimits = append(upstreamLimits, *limit)
+ 		if len(upstreamModels) == 1 {
+ 			admin("/set-model", editBody, http.StatusOK)
+ 		}
+@@ -350,6 +362,30 @@
+ 	sakanaActivation = strings.TrimSuffix(sakanaActivation, "}") + `,"role_id":"sakana"}`
+ 	admin("/"+sakana["intent_id"]+"/activate", sakanaActivation, http.StatusOK)
+ 	admin("/model-options", scope+`,"role_id":"sakana"}`, http.StatusForbidden)
++	owner := scope + `,"role_id":"sakana","room_owner":true`
++	paying := sakanaScope + `,"room_owner":false`
++	assertLimit := func(body string, expected int, canRaise bool) {
++		t.Helper()
++		var out struct {
++			Limit    int  `json:"max_output_tokens"`
++			CanRaise bool `json:"can_raise"`
++		}
++		if err := json.Unmarshal([]byte(body), &out); err != nil || out.Limit != expected || out.CanRaise != canRaise {
++			t.Fatal("unexpected room role limit", body)
++		}
++	}
++	admin("/output-limit", scope+`,"role_id":"sakana","room_owner":false}`, http.StatusForbidden)
++	assertLimit(admin("/output-limit", owner+"}", http.StatusOK), 384, false)
++	admin("/output-limit", owner+`,"expected_max_output_tokens":384,"max_output_tokens":7680}`, http.StatusForbidden)
++	admin("/output-limit", paying+`,"expected_max_output_tokens":384,"max_output_tokens":10240}`, http.StatusBadRequest)
++	assertLimit(admin("/output-limit", paying+`,"expected_max_output_tokens":384,"max_output_tokens":1920}`, http.StatusOK), 1920, true)
++	admin("/output-limit", paying+`,"expected_max_output_tokens":384,"max_output_tokens":7680}`, http.StatusConflict)
++	assertLimit(admin("/output-limit", paying+`,"expected_max_output_tokens":1920,"max_output_tokens":7680}`, http.StatusOK), 7680, true)
++	assertLimit(admin("/output-limit", scope+`,"room_owner":true}`, http.StatusOK), 384, true)
++	admin("/output-limit", paying+`,"room_owner":true}`, http.StatusBadRequest)
++	if payerQuota(503) != 980 {
++		t.Fatal("editing an output limit charged the wallet")
++	}
+ 	upstreamCode = http.StatusOK
+ 	if body := call("$both-roles", input, http.StatusOK); !strings.Contains(body, `"model":"gpt-6-luna"`) {
+ 		t.Fatal(body)
+@@ -360,6 +396,11 @@
+ 		t.Fatal(body)
+ 	}
+ 	call("$both-roles", input, http.StatusConflict)
++	if tail := upstreamLimits[len(upstreamLimits)-2:]; tail[0] != 7680 || tail[1] != 8 {
++		t.Fatalf("configured Sakana and legacy Flux used the wrong upstream limits: %v", tail)
++	}
++	assertLimit(admin("/output-limit", owner+`,"expected_max_output_tokens":7680,"max_output_tokens":1920}`, http.StatusOK), 1920, false)
++	assertLimit(admin("/output-limit", owner+`,"expected_max_output_tokens":1920,"max_output_tokens":384}`, http.StatusOK), 384, false)
+ 	if payerQuota(501) != 940 || payerQuota(503) != 970 || payerQuota(502) != 1000 {
+ 		t.Fatal("same event crossed role or wallet accounting")
+ 	}
+diff --git a/model/tavern_flux_one_click_test.go b/model/tavern_flux_one_click_test.go
+--- a/model/tavern_flux_one_click_test.go
++++ b/model/tavern_flux_one_click_test.go
+@@ -41,15 +41,15 @@
+ 	_, err = ConfirmTavernFluxOneClick(db, room, inviter, "11", "Fixture", "model", request, 11, 0, n+TavernFluxGrantTTL, true, TavernRoleFlux)
+ 	expectFluxWalletError(t, err, ErrFluxInvalid)
+ 
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, capped.ID, limited, "$cap", "model", 51, n, TavernRoleFlux), ErrFluxQuota)
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$big", "model", TavernFluxMaxQuota+1, n, TavernRoleFlux), ErrFluxQuota)
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$msg", "model", 650, n, TavernRoleFlux))
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$msg", "model", 50, n, TavernRoleFlux), ErrFluxDuplicate)
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$wallet", "model", 51, n, TavernRoleFlux), ErrFluxQuota)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, capped.ID, limited, "$cap", "model", 51, n, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxQuota)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$big", "model", TavernFluxMaxQuota+1, n, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxQuota)
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$msg", "model", 650, n, TavernRoleFlux, TavernFluxDefaultOutputTokens))
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$msg", "model", 50, n, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxDuplicate)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$wallet", "model", 51, n, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxQuota)
+ 	assertFluxWalletBalance(t, db, 11, 50)
+ 	assertFluxWalletBalance(t, db, 22, 900)
+ 	mustFluxWallet(t, RevokeTavernFluxGrant(db, unlimited.ID, 11))
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$revoked", "model", 40, n, TavernRoleFlux), ErrFluxForbidden)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, unlimited.ID, room, "$revoked", "model", 40, n, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxForbidden)
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, unlimited.ID, room, "$msg", 320, n, true, TavernRoleFlux))
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, unlimited.ID, room, "$msg", 320, n, true, TavernRoleFlux))
+ 	assertFluxWalletBalance(t, db, 11, 380)
+@@ -63,5 +63,5 @@
+ 	createFluxWalletGrant(t, db, legacy, oldRoom, 11, 0)
+ 	_, err = GetTavernFluxActiveRoom(db, oldRoom, n, TavernRoleFlux)
+ 	expectFluxWalletError(t, err, ErrFluxInvalid)
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, legacy, oldRoom, "$legacy", "fixture", 40, n, TavernRoleFlux), ErrFluxQuota)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, legacy, oldRoom, "$legacy", "fixture", 40, n, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxQuota)
+ }
+diff --git a/model/tavern_flux_role_migration_test.go b/model/tavern_flux_role_migration_test.go
+--- a/model/tavern_flux_role_migration_test.go
++++ b/model/tavern_flux_role_migration_test.go
+@@ -78,7 +78,21 @@
+ 	}
+ 	mustFluxWallet(t, db.Exec("DROP TABLE tavern_flux_invocations_roles_v14").Error)
+ 	mustFluxWallet(t, MigrateTavernFlux(db))
++	// 模拟已有角色版本的回退和重上：仅移除新增列，不重写已产生的授权或账本。
++	upgraded, err := GetTavernFluxActiveRoom(db, room, now, TavernRoleFlux)
++	mustFluxWallet(t, err)
++	mustFluxWallet(t, SetTavernFluxOutputLimit(db, upgraded, 384, 7680, now))
++	mustFluxWallet(t, db.Exec("ALTER TABLE tavern_flux_grants DROP COLUMN max_output_tokens").Error)
++	if db.Migrator().HasColumn(&TavernFluxGrant{}, "max_output_tokens") {
++		t.Fatal("output limit column was not removed by the rollback fixture")
++	}
+ 	mustFluxWallet(t, MigrateTavernFlux(db))
++	mustFluxWallet(t, MigrateTavernFlux(db))
++	upgraded, err = GetTavernFluxActiveRoom(db, room, now, TavernRoleFlux)
++	mustFluxWallet(t, err)
++	if upgraded.MaxOutputTokens != nil || upgraded.OutputTokenLimit() != 384 {
++		t.Fatal("existing role authorization did not remigrate to the default")
++	}
+ 	var copied legacyFluxGrant
+ 	mustFluxWallet(t, db.Take(&copied, "id = ?", oldID).Error)
+ 	if !reflect.DeepEqual(copied, legacy) {
+@@ -109,10 +123,10 @@
+ 	_, err = ActivateTavernFluxIntent(db, sakana.ID, room, inviter, "$sakana_invite", 22, now, TavernRoleSakana)
+ 	mustFluxWallet(t, err)
+ 	// 同房、同事件为两个角色各一次；不同 Bearer 对应的角色不能动另一条授权或占资。
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, sakana.ID, room, held.EventID, "sakana-snapshot", 35, now, TavernRoleSakana))
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, oldID, room, held.EventID, "room-snapshot", 10, now, TavernRoleFlux), ErrFluxDuplicate)
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, sakana.ID, room, held.EventID, "sakana-snapshot", 10, now, TavernRoleSakana), ErrFluxDuplicate)
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, oldID, room, "$wrong", "room-snapshot", 10, now, TavernRoleSakana), ErrFluxForbidden)
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, sakana.ID, room, held.EventID, "sakana-snapshot", 35, now, TavernRoleSakana, TavernFluxDefaultOutputTokens))
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, oldID, room, held.EventID, "room-snapshot", 10, now, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxDuplicate)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, sakana.ID, room, held.EventID, "sakana-snapshot", 10, now, TavernRoleSakana, TavernFluxDefaultOutputTokens), ErrFluxDuplicate)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, oldID, room, "$wrong", "room-snapshot", 10, now, TavernRoleSakana, TavernFluxDefaultOutputTokens), ErrFluxForbidden)
+ 	expectFluxWalletError(t, SettleTavernFluxWallet(db, oldID, room, held.EventID, 0, now, false, TavernRoleSakana), ErrFluxInvalid)
+ 	count, err := RecoverStaleTavernFluxWallet(db, now)
+ 	mustFluxWallet(t, err)
+diff --git a/model/tavern_flux_room_model_test.go b/model/tavern_flux_room_model_test.go
+--- a/model/tavern_flux_room_model_test.go
++++ b/model/tavern_flux_room_model_test.go
+@@ -19,10 +19,10 @@
+ 	mustFluxWallet(t, db.Create(&Ability{Group: "default", Model: "new-model", ChannelId: 9, Enabled: true}).Error)
+ 	old, err := GetTavernFluxActiveRoom(db, room, n, TavernRoleFlux)
+ 	mustFluxWallet(t, err)
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, old.ID, room, "held-before-edit", old.ModelID, 20, n, TavernRoleFlux))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, old.ID, room, "held-before-edit", old.ModelID, 20, n, TavernRoleFlux, TavernFluxDefaultOutputTokens))
+ 	mustFluxWallet(t, SetTavernFluxRoomModel(db, old, old.ModelID, "new-model", "default", 9, n))
+ 	expectFluxWalletError(t, SetTavernFluxRoomModel(db, old, old.ModelID, "third-model", "default", 9, n), ErrFluxModelChanged)
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, old.ID, room, "arrived-after-edit", old.ModelID, 30, n, TavernRoleFlux), ErrFluxModelChanged)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, old.ID, room, "arrived-after-edit", old.ModelID, 30, n, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxModelChanged)
+ 	var invocationCount int64
+ 	mustFluxWallet(t, db.Model(&TavernFluxInvocation{}).Where("event_id = ?", "arrived-after-edit").Count(&invocationCount).Error)
+ 	if invocationCount != 0 {
+@@ -36,9 +36,38 @@
+ 		t.Fatal("model switch changed another grant field")
+ 	}
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, old.ID, room, "held-before-edit", 10, n, true, TavernRoleFlux))
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, old.ID, room, "arrived-after-edit", newGrant.ModelID, 30, n, TavernRoleFlux))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, old.ID, room, "arrived-after-edit", newGrant.ModelID, 30, n, TavernRoleFlux, TavernFluxDefaultOutputTokens))
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, old.ID, room, "arrived-after-edit", 10, n, true, TavernRoleFlux))
+ 	assertFluxWalletBalance(t, db, 71, 280)
+ 	assertFluxWalletUsage(t, db, 71, 20, 2)
+ 	assertFluxWalletGrant(t, db, old.ID, 0, 20)
+ }
++
++// TestTavernFluxOutputLimitRejectsStaleReservation 变更之后拒绝旧报价，已预留的事件仍按原额度结算。
++func TestTavernFluxOutputLimitRejectsStaleReservation(t *testing.T) {
++	db := newFluxWalletTestDB(t)
++	const room, n = "!output-limit:test", fluxWalletTestNow
++	createFluxWalletUser(t, db, 72, 300, common.UserStatusEnabled)
++	createFluxWalletGrant(t, db, "output", room, 72, 200)
++	old, err := GetTavernFluxActiveRoom(db, room, n, TavernRoleFlux)
++	mustFluxWallet(t, err)
++	if old.MaxOutputTokens != nil || old.OutputTokenLimit() != 384 {
++		t.Fatal("legacy authorization did not keep its default")
++	}
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, old.ID, room, "held", old.ModelID, 20, n, old.RoleID, 384))
++	mustFluxWallet(t, SetTavernFluxOutputLimit(db, old, 384, 7680, n))
++	expectFluxWalletError(t, SetTavernFluxOutputLimit(db, old, 384, 1920, n), ErrFluxOutputLimitChanged)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, old.ID, room, "new", old.ModelID, 50, n, old.RoleID, 384), ErrFluxOutputLimitChanged)
++	assertFluxWalletBalance(t, db, 72, 280)
++	mustFluxWallet(t, SettleTavernFluxWallet(db, old.ID, room, "held", 10, n, true, old.RoleID))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, old.ID, room, "new", old.ModelID, 50, n, old.RoleID, 7680))
++	mustFluxWallet(t, SettleTavernFluxWallet(db, old.ID, room, "new", 20, n, true, old.RoleID))
++	assertFluxWalletBalance(t, db, 72, 270)
++	assertFluxWalletGrant(t, db, old.ID, 0, 30)
++	mustFluxWallet(t, SetTavernFluxOutputLimit(db, old, 7680, 384, n))
++	saved, err := GetTavernFluxActiveRoom(db, room, n, old.RoleID)
++	mustFluxWallet(t, err)
++	if saved.MaxOutputTokens != nil || saved.PayerID != old.PayerID || saved.QuotaLimit != old.QuotaLimit || saved.GrantExpiresAt != old.GrantExpiresAt {
++		t.Fatal("reset did not restore only the default limit")
++	}
++}
+diff --git a/model/tavern_flux_wallet_test.go b/model/tavern_flux_wallet_test.go
+--- a/model/tavern_flux_wallet_test.go
++++ b/model/tavern_flux_wallet_test.go
+@@ -111,21 +111,21 @@
+ 	createFluxWalletGrant(t, db, "second", b, 11, 300)
+ 	createFluxWalletGrant(t, db, "third", c, 22, 200)
+ 
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, "first", a, "e-a", "fixture", 300, fluxWalletTestNow, TavernRoleFlux))
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, "second", b, "e-b", "fixture", 200, fluxWalletTestNow, TavernRoleFlux))
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, "third", c, "e-c", "fixture", 100, fluxWalletTestNow, TavernRoleFlux))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, "first", a, "e-a", "fixture", 300, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, "second", b, "e-b", "fixture", 200, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, "third", c, "e-c", "fixture", 100, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens))
+ 	assertFluxWalletBalance(t, db, 11, 500)
+ 	assertFluxWalletBalance(t, db, 22, 700)
+ 	assertFluxWalletBalance(t, db, 33, 500)
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "first", a, "e-a", "fixture", 300, fluxWalletTestNow, TavernRoleFlux), ErrFluxDuplicate)
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "first", b, "wrong-room", "fixture", 20, fluxWalletTestNow, TavernRoleFlux), ErrFluxForbidden)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "first", a, "e-a", "fixture", 300, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxDuplicate)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "first", b, "wrong-room", "fixture", 20, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxForbidden)
+ 	expectFluxWalletError(t, SettleTavernFluxWallet(db, "first", b, "e-b", 90, fluxWalletTestNow, true, TavernRoleFlux), ErrFluxInvalid)
+ 	assertFluxWalletGrant(t, db, "first", 300, 0)
+ 	assertFluxWalletGrant(t, db, "second", 200, 0)
+ 
+ 	mustFluxWallet(t, RevokeTavernFluxGrant(db, "first", 11))
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "first", a, "after-revoke", "fixture", 10, fluxWalletTestNow, TavernRoleFlux), ErrFluxForbidden)
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "second", b, "over-room", "fixture", 101, fluxWalletTestNow, TavernRoleFlux), ErrFluxQuota)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "first", a, "after-revoke", "fixture", 10, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxForbidden)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "second", b, "over-room", "fixture", 101, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrFluxQuota)
+ 	// 已撤销房的在途记录仍归原授权与原付款账户，其他房保持独立且可用。
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, "first", a, "e-a", 120, fluxWalletTestNow, true, TavernRoleFlux))
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, "first", a, "e-a", 120, fluxWalletTestNow, true, TavernRoleFlux))
+@@ -133,7 +133,7 @@
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, "second", b, "e-b", 90, fluxWalletTestNow, true, TavernRoleFlux))
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, "third", c, "e-c", 0, fluxWalletTestNow, false, TavernRoleFlux))
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, "third", c, "e-c", 0, fluxWalletTestNow, false, TavernRoleFlux))
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, "second", b, "after-other-room-revoke", "fixture", 10, fluxWalletTestNow, TavernRoleFlux))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, "second", b, "after-other-room-revoke", "fixture", 10, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens))
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, "second", b, "after-other-room-revoke", 0, fluxWalletTestNow, false, TavernRoleFlux))
+ 	assertFluxWalletBalance(t, db, 11, 790)
+ 	assertFluxWalletBalance(t, db, 22, 800)
+@@ -151,7 +151,7 @@
+ 	const room = "!cap:example.test"
+ 	createFluxWalletUser(t, db, 44, 500, common.UserStatusEnabled)
+ 	createFluxWalletGrant(t, db, "cap", room, 44, 300)
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, "cap", room, "over", "fixture", 80, fluxWalletTestNow, TavernRoleFlux))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, "cap", room, "over", "fixture", 80, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens))
+ 	assertFluxWalletBalance(t, db, 44, 420)
+ 	expectFluxWalletError(t, SettleTavernFluxWallet(db, "cap", room, "over", 81, fluxWalletTestNow, true, TavernRoleFlux), ErrTavernFluxActualExceedsReservation)
+ 	expectFluxWalletError(t, SettleTavernFluxWallet(db, "cap", room, "over", 81, fluxWalletTestNow, true, TavernRoleFlux), ErrTavernFluxActualExceedsReservation)
+@@ -188,7 +188,7 @@
+ 		go func() {
+ 			ready.Done()
+ 			<-start
+-			output <- result{id, room, ReserveTavernFluxWallet(db, id, room, id, "fixture", 70, fluxWalletTestNow, TavernRoleFlux)}
++			output <- result{id, room, ReserveTavernFluxWallet(db, id, room, id, "fixture", 70, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens)}
+ 		}()
+ 	}
+ 	ready.Wait()
+@@ -216,11 +216,11 @@
+ 	const room = "!batch:example.test"
+ 	createFluxWalletUser(t, db, 66, 200, common.UserStatusEnabled)
+ 	createFluxWalletGrant(t, db, "batch", room, 66, 200)
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, "batch", room, "pre-existing", "fixture", 100, fluxWalletTestNow, TavernRoleFlux))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, "batch", room, "pre-existing", "fixture", 100, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens))
+ 	oldBatch := common.BatchUpdateEnabled
+ 	common.BatchUpdateEnabled = true
+ 	t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
+-	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "batch", room, "new", "fixture", 30, fluxWalletTestNow, TavernRoleFlux), ErrTavernFluxWalletBatchEnabled)
++	expectFluxWalletError(t, ReserveTavernFluxWallet(db, "batch", room, "new", "fixture", 30, fluxWalletTestNow, TavernRoleFlux, TavernFluxDefaultOutputTokens), ErrTavernFluxWalletBatchEnabled)
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, "batch", room, "pre-existing", 10, fluxWalletTestNow, true, TavernRoleFlux))
+ 	assertFluxWalletBalance(t, db, 66, 190)
+ 	assertFluxWalletUsage(t, db, 66, 10, 1)
+@@ -235,12 +235,12 @@
+ 	now := fluxWalletTestNow + fluxWalletStaleSeconds
+ 	for i := 0; i < fluxWalletRecoveryBatch+1; i++ {
+ 		event := fmt.Sprintf("stale-%02d", i)
+-		mustFluxWallet(t, ReserveTavernFluxWallet(db, "recover", room, event, "fixture", 10, fluxWalletTestNow-int64(fluxWalletRecoveryBatch-i), TavernRoleFlux))
++		mustFluxWallet(t, ReserveTavernFluxWallet(db, "recover", room, event, "fixture", 10, fluxWalletTestNow-int64(fluxWalletRecoveryBatch-i), TavernRoleFlux, TavernFluxDefaultOutputTokens))
+ 	}
+ 	// 正好十五分钟可退，少一秒不可退；旧版本 room-only reservation 不在钱包补偿范围。
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, "recover", room, "fresh", "fixture", 10, fluxWalletTestNow+1, TavernRoleFlux))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, "recover", room, "fresh", "fixture", 10, fluxWalletTestNow+1, TavernRoleFlux, TavernFluxDefaultOutputTokens))
+ 	mustFluxWallet(t, ReserveTavernFluxInvocation(db, "recover", room, "old-kind", 10, fluxWalletTestNow-100, TavernRoleFlux))
+-	mustFluxWallet(t, ReserveTavernFluxWallet(db, "recover", room, "paid", "fixture", 10, fluxWalletTestNow-100, TavernRoleFlux))
++	mustFluxWallet(t, ReserveTavernFluxWallet(db, "recover", room, "paid", "fixture", 10, fluxWalletTestNow-100, TavernRoleFlux, TavernFluxDefaultOutputTokens))
+ 	mustFluxWallet(t, SettleTavernFluxWallet(db, "recover", room, "paid", 7, now, true, TavernRoleFlux))
+ 	mustFluxWallet(t, RevokeTavernFluxGrant(db, "recover", 77))
+ 	assertFluxWalletBalance(t, db, 77, 193)

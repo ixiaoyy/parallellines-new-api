@@ -1,0 +1,303 @@
+diff --git a/middleware/workspace_image.go b/middleware/workspace_image.go
+new file mode 100644
+--- /dev/null
++++ b/middleware/workspace_image.go
+@@ -0,0 +1,81 @@
++package middleware
++
++import (
++	"bytes"
++	"encoding/base64"
++	"image/jpeg"
++	"mime/multipart"
++	"net/http"
++	"strings"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/gin-gonic/gin"
++)
++
++const WorkspaceImagePath = "/workspace-ai/internal/v1/images/edits"
++const WorkspaceImageModel = "pl-life-image"
++const WorkspaceImageQuota = "workspace_image_quota"
++
++type workspaceEdit struct {
++	Quote  bool   `json:"quote"`
++	Quota  int    `json:"quota"`
++	Prompt string `json:"prompt"`
++	JPEG   string `json:"jpeg"`
++}
++
++// workspaceImageForm 仅转换已限长的单图指令；原始 JSON 仍用于票据校验。报价不接收照片。
++func workspaceImageForm(c *gin.Context, body []byte) ([]byte, string, error) {
++	var edit workspaceEdit
++	if err := common.DecodeStrictJSON(bytes.NewReader(body), &edit); err != nil {
++		return nil, "", err
++	}
++	var buf bytes.Buffer
++	w := multipart.NewWriter(&buf)
++	if edit.Quote {
++		if edit.Quota != 0 || edit.Prompt != "" || edit.JPEG != "" {
++			return nil, "", http.ErrNotSupported
++		}
++	} else {
++		if edit.Quota <= 0 || len(edit.Prompt) > 8192 || strings.TrimSpace(edit.Prompt) == "" {
++			return nil, "", http.ErrNotSupported
++		}
++		raw, err := base64.StdEncoding.Strict().DecodeString(edit.JPEG)
++		if err != nil || len(raw) > 256*1024 {
++			return nil, "", http.ErrNotSupported
++		}
++		config, err := jpeg.DecodeConfig(bytes.NewReader(raw))
++		if err != nil || config.Width > 1600 || config.Height > 1600 {
++			return nil, "", http.ErrNotSupported
++		}
++		file, err := w.CreateFormFile("image", "portrait.jpg")
++		if err != nil {
++			return nil, "", err
++		}
++		if _, err = file.Write(raw); err != nil {
++			return nil, "", err
++		}
++	}
++	for name, value := range map[string]string{"model": WorkspaceImageModel, "n": "1", "size": "1024x1024", "prompt": edit.Prompt} {
++		if err := w.WriteField(name, value); err != nil {
++			return nil, "", err
++		}
++	}
++	if err := w.Close(); err != nil {
++		return nil, "", err
++	}
++	c.Set(WorkspaceImageQuota, edit.Quota)
++	return buf.Bytes(), w.FormDataContentType(), nil
++}
++
++// WorkspaceImageLimit 在原生 TokenAuth 后仅授权该次图片请求，不扩展已存凭据或聊天白名单。
++func WorkspaceImageLimit(c *gin.Context) {
++	v, _ := c.Get(workspaceAIIdentityKey)
++	identity, ok := v.(chatOAuthIdentity)
++	if !ok || identity.userID != c.GetInt("id") || identity.tokenID != c.GetInt("token_id") || c.Request.URL.Path != "/v1/images/edits" {
++		c.AbortWithStatus(http.StatusForbidden)
++		return
++	}
++	common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{WorkspaceImageModel: true})
++	c.Next()
++}
+diff --git a/middleware/workspace_ai.go b/middleware/workspace_ai.go
+--- a/middleware/workspace_ai.go
++++ b/middleware/workspace_ai.go
+@@ -142,7 +142,8 @@
+ 		c.AbortWithStatus(http.StatusNotFound)
+ 		return
+ 	}
+-	if c.Request.RequestURI != WorkspaceAIPath || c.GetHeader("Content-Type") != "application/json" {
++	imageEdit := c.Request.RequestURI == WorkspaceImagePath && os.Getenv("WORKSPACE_IMAGE_ENABLED") == "true"
++	if (!imageEdit && c.Request.RequestURI != WorkspaceAIPath) || c.GetHeader("Content-Type") != "application/json" {
+ 		c.AbortWithStatus(http.StatusBadRequest)
+ 		return
+ 	}
+@@ -153,29 +154,43 @@
+ 		c.AbortWithStatus(http.StatusUnauthorized)
+ 		return
+ 	}
+-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, workspaceMaxRequestBytes+1))
+-	if err != nil || len(body) > workspaceMaxRequestBytes {
++	limit := int64(workspaceMaxRequestBytes)
++	if imageEdit {
++		limit = 448 * 1024
++	}
++	body, err := io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
++	if err != nil || int64(len(body)) > limit {
+ 		c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+ 		return
+ 	}
+-	var message workspaceRequest
+-	if !utf8.Valid(body) || common.DecodeStrictJSON(bytes.NewReader(body), &message) != nil ||
+-		!validWorkspaceMessages(message) {
+-		c.AbortWithStatus(http.StatusBadRequest)
+-		return
+-	}
+-	models, selected := workspaceModelPolicy()
+-	if !slices.Contains(models, selected) {
+-		c.AbortWithStatus(http.StatusServiceUnavailable)
+-		return
+-	}
+-	if !slices.Contains(models, message.Model) {
+-		c.AbortWithStatus(http.StatusForbidden)
+-		return
+-	}
+-	// 对原始正文兑换一次性授权，进入原生转发时只使用验证后的字段。
+ 	digest := sha256.Sum256(body)
+-	canonical, err := common.Marshal(message)
++	var canonical []byte
++	media, path := "application/json", "/v1/chat/completions"
++	if imageEdit {
++		path = "/v1/images/edits"
++		if !utf8.Valid(body) {
++			c.AbortWithStatus(http.StatusBadRequest)
++			return
++		}
++		canonical, media, err = workspaceImageForm(c, body)
++	} else {
++		var message workspaceRequest
++		if !utf8.Valid(body) || common.DecodeStrictJSON(bytes.NewReader(body), &message) != nil ||
++			!validWorkspaceMessages(message) {
++			c.AbortWithStatus(http.StatusBadRequest)
++			return
++		}
++		models, selected := workspaceModelPolicy()
++		if !slices.Contains(models, selected) {
++			c.AbortWithStatus(http.StatusServiceUnavailable)
++			return
++		}
++		if !slices.Contains(models, message.Model) {
++			c.AbortWithStatus(http.StatusForbidden)
++			return
++		}
++		canonical, err = common.Marshal(message)
++	}
+ 	if err != nil {
+ 		c.AbortWithStatus(http.StatusBadRequest)
+ 		return
+@@ -244,10 +259,10 @@
+ 	c.Set(workspaceAIIdentityKey, chatOAuthIdentity{userID: user.Id, tokenID: token.Id})
+ 	// 清除入站凭据，只把已核验用户的服务端令牌交给原生 TokenAuth。
+ 	c.Request = c.Request.WithContext(ctx)
+-	c.Request.Header = http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + token.Key}}
++	c.Request.Header = http.Header{"Content-Type": {media}, "Authorization": {"Bearer " + token.Key}}
+ 	c.Request.Body = io.NopCloser(bytes.NewReader(canonical))
+ 	c.Request.ContentLength = int64(len(canonical))
+-	c.Request.URL.Path = "/v1/chat/completions"
++	c.Request.URL.Path = path
+ 	c.Request.RequestURI = c.Request.URL.Path
+ 	c.Next()
+ }
+diff --git a/router/relay-router.go b/router/relay-router.go
+--- a/router/relay-router.go
++++ b/router/relay-router.go
+@@ -21,6 +21,11 @@
+ 		middleware.WorkspaceAIAuth, middleware.TokenAuth(), middleware.WorkspaceWalletOnly,
+ 		middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+ 			controller.Relay(c, types.RelayFormatOpenAI)
++		})
++	router.POST(middleware.WorkspaceImagePath, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(),
++		middleware.WorkspaceAIAuth, middleware.TokenAuth(), middleware.WorkspaceImageLimit, middleware.WorkspaceWalletOnly,
++		middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
++			controller.Relay(c, types.RelayFormatOpenAIImage)
+ 		})
+ 	// https://platform.openai.com/docs/api-reference/introduction
+ 	modelsRouter := router.Group("/v1/models")
+diff --git a/controller/relay.go b/controller/relay.go
+--- a/controller/relay.go
++++ b/controller/relay.go
+@@ -26,6 +26,7 @@
+ 
+ 	"github.com/bytedance/gopkg/util/gopool"
+ 	"github.com/samber/lo"
++	"github.com/shopspring/decimal"
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/gorilla/websocket"
+@@ -158,6 +159,26 @@
+ 		return
+ 	}
+ 
++	// 报价与出图经过同一分组、渠道和原生定价；只接受按张计价的专用模型。
++	if requested, ok := c.Get(middleware.WorkspaceImageQuota); ok {
++		// 按张结算采用十进制四舍五入，原生预扣的浮点截断不能充当最终报价。
++		quota := int(decimal.NewFromFloat(priceData.ModelPrice).Mul(decimal.NewFromFloat(common.QuotaPerUnit)).
++			Mul(decimal.NewFromFloat(priceData.GroupRatioInfo.GroupRatio)).Round(0).IntPart())
++		if !middleware.IsWorkspaceAI(c) || relayInfo.OriginModelName != middleware.WorkspaceImageModel || !priceData.UsePrice || priceData.FreeModel || quota <= 0 || common.GetContextKeyInt(c, constant.ContextKeyChannelType) != constant.ChannelTypeOpenAI {
++			c.AbortWithStatus(http.StatusServiceUnavailable)
++			return
++		}
++		if requested == 0 {
++			c.JSON(http.StatusOK, gin.H{"quota": quota})
++			return
++		}
++		priceData.QuotaToPreConsume = quota
++		relayInfo.PriceData = priceData
++		if requested != quota {
++			c.AbortWithStatus(http.StatusConflict)
++			return
++		}
++	}
+ 	// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
+ 
+ 	if priceData.FreeModel {
+diff --git a/relay/channel/api_request.go b/relay/channel/api_request.go
+--- a/relay/channel/api_request.go
++++ b/relay/channel/api_request.go
+@@ -339,6 +339,10 @@
+ 	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("new request failed: %w", err)
++	}
++	// 私有图片请求与一次性授权共用总超时，断开后取消在途请求。
++	if _, ok := common2.GetContextKey(c, appconstant.ContextKeyWorkspaceAIIdentity); ok {
++		req = req.WithContext(c.Request.Context())
+ 	}
+ 	// set form data
+ 	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+diff --git a/relay/image_handler.go b/relay/image_handler.go
+--- a/relay/image_handler.go
++++ b/relay/image_handler.go
+@@ -1,6 +1,11 @@
+ package relay
+ 
+ import (
++	"encoding/base64"
++	"image"
++	_ "image/jpeg"
++	_ "image/png"
++
+ 	"bytes"
+ 	"fmt"
+ 	"io"
+@@ -106,6 +111,10 @@
+ 		}
+ 	}
+ 
++	// 仅工作台出图要求单张可解码的内联结果，拒绝空成功或外部 URL，交原生路径退款。
++	if _, ok := common.GetContextKey(c, constant.ContextKeyWorkspaceAIIdentity); ok && !validWorkspaceImage(httpResp) {
++		return types.NewErrorWithStatusCode(fmt.Errorf("invalid image response"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
++	}
+ 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
+ 	if newAPIError != nil {
+ 		// reset status code 重置状态码
+@@ -155,3 +164,34 @@
+ 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
+ 	return nil
+ }
++
++// validWorkspaceImage 有界读取供应商响应，校验成功后恢复原始正文供原生用量处理。
++func validWorkspaceImage(resp *http.Response) bool {
++	if resp == nil {
++		return false
++	}
++	defer resp.Body.Close()
++	const limit = 12 << 20
++	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
++	var result struct {
++		Data []struct {
++			Image string `json:"b64_json"`
++		}
++	}
++	if err != nil || len(data) > limit || common.Unmarshal(data, &result) != nil || len(result.Data) != 1 {
++		return false
++	}
++	raw, err := base64.StdEncoding.Strict().DecodeString(result.Data[0].Image)
++	if err != nil {
++		return false
++	}
++	cfg, kind, err := image.DecodeConfig(bytes.NewReader(raw))
++	if err != nil || (kind != "png" && kind != "jpeg") || cfg.Width != 1024 || cfg.Height != 1024 {
++		return false
++	}
++	if _, _, err = image.Decode(bytes.NewReader(raw)); err != nil {
++		return false
++	}
++	resp.Body = io.NopCloser(bytes.NewReader(data))
++	return true
++}

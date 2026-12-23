@@ -1,0 +1,192 @@
+--- a/web/src/components/auth/MainUnifiedBoundary.jsx
++++ b/web/src/components/auth/MainUnifiedBoundary.jsx
+@@ -16,8 +16,7 @@
+   const [statusState] = useContext(StatusContext);
+   const [, dispatch] = useContext(UserContext);
+   const location = useLocation();
+-  const locationRef = useRef(location);
+-  locationRef.current = location;
++  const recovering = useRef(false);
+   const frame = useRef(null);
+   const [requestId] = useState(() =>
+     Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+@@ -27,6 +26,8 @@
+   const [ready, setReady] = useState(false);
+   // 保存原始状态文案键；切换语言只重绘，不重新发起会话检查。
+   const [error, setError] = useState('');
++  const [needsRecovery, setNeedsRecovery] = useState(false);
++  const [starting, setStarting] = useState(false);
+   const enabled = statusState?.status?.main_unified_web_login_enabled === true;
+   const recovery =
+     ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname) &&
+@@ -36,6 +37,23 @@
+   const privatePage =
+     location.pathname.startsWith('/console') ||
+     location.pathname === '/chat2link';
++
++  // 只有用户点击才发起授权；失败留在原页，允许用户再次尝试。
++  const recoverLogin = async () => {
++    if (recovering.current) return;
++    recovering.current = true;
++    setStarting(true);
++    try {
++      await startMainUnifiedLogin(
++        `${location.pathname}${location.search}${location.hash}`,
++        true,
++      );
++    } catch {
++      recovering.current = false;
++      setStarting(false);
++      setError('登录未完成，请重试。');
++    }
++  };
+ 
+   useEffect(() => {
+     if (!enabled || bypass) return;
+@@ -64,7 +82,7 @@
+         received = true;
+         sequence++;
+         pendingEvent = null;
+-        hidePrivatePage();
++        // 查不到主站时不把已确认会话变成匿名；私有 API 仍独立鉴权。
+         setError('暂时无法确认登录状态，请稍后重试。');
+         return;
+       }
+@@ -83,7 +101,19 @@
+         : null;
+       const own = ++sequence;
+       // 同一已验证会话后台复查，不卸载控制台；新身份或退出仍立即关门。
++      const epoch = sessionStorage.getItem('pl-unified-epoch');
++      const changed = Boolean(
++        (confirmedSession && session !== confirmedSession) ||
++        (session && epoch && epoch !== data.auth_epoch),
++      );
+       if (!session || session !== confirmedSession) hidePrivatePage();
++      if (!session || changed) {
++        // 已明确退出或换号，先收起旧身份，再等后端确认；暂时不可用不能走这里。
++        clearUnifiedPrivateCache();
++        dispatch({ type: 'logout' });
++        sessionStorage.removeItem('pl-unified-epoch');
++        setNeedsRecovery(false);
++      }
+       if (working) {
+         pendingEvent = event;
+         return;
+@@ -93,10 +123,7 @@
+         if (!data.authenticated) {
+           await API.post('/api/user/unified/local-clear');
+           if (closed || own !== sequence) return;
+-          clearUnifiedPrivateCache();
+-          dispatch({ type: 'logout' });
+           sessionStorage.removeItem('pl-unified-attempt');
+-          sessionStorage.removeItem('pl-unified-epoch');
+           setError('');
+           setReady(true);
+           return;
+@@ -107,38 +134,30 @@
+         });
+         if (closed || own !== sequence) return;
+         const local = response.data?.data;
+-        const epoch = sessionStorage.getItem('pl-unified-epoch');
++        if (!response.data?.success || typeof local?.authenticated !== 'boolean') {
++          throw new Error('unavailable_session_state');
++        }
+         if (
+-          response.data?.success &&
+-          local?.authenticated &&
++          local.authenticated &&
+           local.subject === data.subject &&
+           (!epoch || epoch === data.auth_epoch) &&
+           localStorage.getItem('user')
+         ) {
+           confirmedSession = session;
+           sessionStorage.setItem('pl-unified-epoch', data.auth_epoch);
+-          sessionStorage.removeItem('pl-unified-attempt');
++          setNeedsRecovery(false);
+           setError('');
+           setReady(true);
+           return;
+         }
+-        // 主体或浏览器登录代次不同，先销毁旧账号状态，再完整重走原 OIDC；不借旧身份静默恢复。
++        // 网关会话失效时关闭私有页面，留在当前地址等待用户恢复。
+         hidePrivatePage();
+         clearUnifiedPrivateCache();
+         dispatch({ type: 'logout' });
+-        if (sessionStorage.getItem('pl-unified-attempt') === session) {
+-          setError('登录未完成，请重试。');
+-          return;
+-        }
+-        sessionStorage.setItem('pl-unified-attempt', session);
+-        sessionStorage.setItem('pl-unified-epoch', data.auth_epoch);
+-        const here = locationRef.current;
+-        await startMainUnifiedLogin(
+-          `${here.pathname}${here.search}${here.hash}`,
+-        );
++        setError('');
++        setNeedsRecovery(true);
+       } catch (e) {
+         if (!closed && own === sequence) {
+-          hidePrivatePage();
+           setError('暂时无法确认登录状态，请稍后重试。');
+         }
+       } finally {
+@@ -189,13 +208,23 @@
+           src={`${MAIN_ORIGIN}/auth/unified/state?client=newapi&request_id=${requestId}`}
+         />
+       )}
+-      {enabled && !bypass && privatePage && error && (
++      {enabled && !bypass && privatePage && (error || needsRecovery) && (
+         <p role='status' style={{ margin: '80px 24px 0' }}>
+-          {t(error)} <a href='/login'>{t('登录')}</a>
++          {t(error || '登录已过期，请重新登录。')}
++          {needsRecovery && (
++            <button
++              type='button'
++              className='ml-2 underline'
++              disabled={starting}
++              onClick={recoverLogin}
++            >
++              {t(starting ? '正在确认登录…' : '恢复登录')}
++            </button>
++          )}
+         </p>
+       )}
+       {enabled && !bypass && privatePage && !ready ? (
+-        error ? null : (
++        error || needsRecovery ? null : (
+           <p style={{ margin: '112px 24px' }}>{t('正在确认登录…')}</p>
+         )
+       ) : (
+--- a/web/src/i18n/locales/en.json
++++ b/web/src/i18n/locales/en.json
+@@ -3812,6 +3812,8 @@
+     "登录未完成，请重试。": "Sign-in was not completed. Please try again.",
+     "正在加载…": "Loading…",
+     "主站登录状态": "ParallelLines sign-in status",
++    "登录已过期，请重新登录。": "Your session has expired. Please sign in again.",
++    "恢复登录": "Restore sign-in",
+     "正在确认登录…": "Checking sign-in status…",
+     "主站统一登录暂不可用，请重试": "ParallelLines sign-in is temporarily unavailable. Please try again.",
+     "退出失败": "Sign-out failed",
+--- a/web/src/i18n/locales/zh-CN.json
++++ b/web/src/i18n/locales/zh-CN.json
+@@ -3796,6 +3796,8 @@
+     "登录未完成，请重试。": "登录未完成，请重试。",
+     "正在加载…": "正在加载…",
+     "主站登录状态": "主站登录状态",
++    "登录已过期，请重新登录。": "登录已过期，请重新登录。",
++    "恢复登录": "恢复登录",
+     "正在确认登录…": "正在确认登录…",
+     "主站统一登录暂不可用，请重试": "主站统一登录暂不可用，请重试",
+     "退出失败": "退出失败",
+--- a/web/src/components/layout/Footer.jsx
++++ b/web/src/components/layout/Footer.jsx
+@@ -248,7 +248,7 @@
+       {/* 对应源码入口独立于自定义页脚；未登录也可访问，原上游署名保持不变。 */}
+       <div className='px-6 pb-4 text-center text-sm'>
+         <a
+-          href='https://github.com/ixiaoyy/parallellines-new-api/releases/tag/v0.13.2-pkce.16-loginfix.7-models62'
++          href='https://github.com/ixiaoyy/parallellines-new-api/releases/tag/v0.13.2-pkce.16-loginfix.7-models62.2'
+           target='_blank'
+           rel='noopener noreferrer'
+           className='!text-semi-color-primary hover:underline'

@@ -1,0 +1,420 @@
+diff --git a/controller/tavern_flux.go b/controller/tavern_flux.go
+--- a/controller/tavern_flux.go
++++ b/controller/tavern_flux.go
+@@ -252,7 +252,7 @@
+ 	case errors.Is(err, model.ErrFluxForbidden):
+ 		fluxError(c, http.StatusForbidden, "flux_authorization_denied")
+ 	case errors.Is(err, model.ErrFluxConflict), errors.Is(err, model.ErrFluxInvalid), errors.Is(err, model.ErrFluxDuplicate),
+-		errors.Is(err, model.ErrFluxModelChanged), errors.Is(err, model.ErrFluxModelUnavailable):
++		errors.Is(err, model.ErrFluxModelChanged), errors.Is(err, model.ErrFluxModelUnavailable), errors.Is(err, model.ErrFluxOutputLimitChanged):
+ 		fluxError(c, http.StatusConflict, err.Error())
+ 	case errors.Is(err, model.ErrFluxQuota):
+ 		fluxError(c, http.StatusPaymentRequired, "flux_room_budget_exhausted")
+@@ -418,7 +418,7 @@
+ 		fluxStoreError(c, model.ErrFluxForbidden)
+ 		return
+ 	}
+-	if grant.Status == model.TavernFluxConfirmed && grant.ModelID != os.Getenv("TAVERN_FLUX_MODEL_ID") && fluxSelectableModel(c, payer, grant.ModelID) == 0 {
++	if grant.Status == model.TavernFluxConfirmed && grant.ModelID != os.Getenv("TAVERN_FLUX_MODEL_ID") && fluxSelectableModel(c, payer, grant.ModelID, grant.OutputTokenLimit()) == 0 {
+ 		fluxStoreError(c, model.ErrFluxModelUnavailable)
+ 		return
+ 	}
+diff --git a/controller/tavern_flux_native.go b/controller/tavern_flux_native.go
+--- a/controller/tavern_flux_native.go
++++ b/controller/tavern_flux_native.go
+@@ -32,7 +32,6 @@
+ 	"gorm.io/gorm/clause"
+ )
+ 
+-const fluxMaxOutputTokens = 384
+ const fluxMaxResponseBytes = 256 * 1024
+ 
+ var fluxNativeHTTP = &http.Client{
+@@ -94,7 +93,7 @@
+ 	} else if body.MaxCompletionTokens != nil && body.MaxTokens == nil {
+ 		maxOutput = *body.MaxCompletionTokens
+ 	}
+-	if body.Model != routeMarker || body.Stream || len(body.Messages) != 2 || maxOutput < 1 || maxOutput > fluxMaxOutputTokens ||
++	if body.Model != routeMarker || body.Stream || len(body.Messages) != 2 || maxOutput < 1 || maxOutput > model.TavernFluxDefaultOutputTokens ||
+ 		body.Messages[0].Role != "system" || body.Messages[1].Role != "user" ||
+ 		strings.TrimSpace(body.Messages[0].Content) == "" || strings.TrimSpace(body.Messages[1].Content) == "" ||
+ 		body.Temperature != nil && (*body.Temperature < 0 || *body.Temperature > 2) {
+@@ -275,6 +274,20 @@
+ 		return
+ 	}
+ 	input.Model = grant.ModelID
++	// Bot 继续发送原请求上限；只有活动授权的显式档位才由网关覆盖，报价和上游共用此值。
++	limit := grant.OutputTokenLimit()
++	if !model.ValidTavernFluxOutputLimit(limit) {
++		fluxStoreError(c, model.ErrFluxInvalid)
++		return
++	}
++	if grant.MaxOutputTokens != nil {
++		outputBound = limit
++		if input.MaxTokens != nil {
++			input.MaxTokens = &outputBound
++		} else {
++			input.MaxCompletionTokens = &outputBound
++		}
++	}
+ 	provider, err := fluxNativeChannel(c, payer, grant.ModelID)
+ 	if err != nil {
+ 		fluxError(c, http.StatusServiceUnavailable, "flux_native_channel_unavailable")
+@@ -285,7 +298,7 @@
+ 		fluxError(c, http.StatusServiceUnavailable, "flux_native_price_unavailable")
+ 		return
+ 	}
+-	if err := model.ReserveTavernFluxWallet(model.DB.WithContext(c.Request.Context()), grant.ID, grant.RoomID, eventID, grant.ModelID, int64(reserved), fluxNow(), grant.RoleID); err != nil {
++	if err := model.ReserveTavernFluxWallet(model.DB.WithContext(c.Request.Context()), grant.ID, grant.RoomID, eventID, grant.ModelID, int64(reserved), fluxNow(), grant.RoleID, limit); err != nil {
+ 		fluxStoreError(c, err)
+ 		return
+ 	}
+diff --git a/controller/tavern_flux_one_click.go b/controller/tavern_flux_one_click.go
+--- a/controller/tavern_flux_one_click.go
++++ b/controller/tavern_flux_one_click.go
+@@ -101,7 +101,7 @@
+ 		return
+ 	}
+ 	// 旧 Synapse 不传型号时仍以配置的默认型号发起；显式选择必须当前可定价。
+-	modelAvailable := len(body.model) == 0 || fluxSelectableModel(c, payer, selected) != 0
++	modelAvailable := len(body.model) == 0 || fluxSelectableModel(c, payer, selected, model.TavernFluxDefaultOutputTokens) != 0
+ 	g, err := model.ConfirmTavernFluxOneClick(model.DB.WithContext(c.Request.Context()), *body.room, *body.inviter,
+ 		*body.subject, label, selected, *body.request, payer.Id, limit, fluxNow(), modelAvailable, role)
+ 	if err != nil {
+diff --git a/controller/tavern_flux_output_limit.go b/controller/tavern_flux_output_limit.go
+new file mode 100644
+--- /dev/null
++++ b/controller/tavern_flux_output_limit.go
+@@ -0,0 +1,87 @@
++package controller
++
++import (
++	"errors"
++	"net/http"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/gin-gonic/gin"
++	"gorm.io/gorm"
++)
++
++// TavernFluxOutputLimit 通过受信 Synapse 读写当前角色档位；房主可降低，只有绑定钱包的付款人可提高。
++// expected_max_output_tokens 和 max_output_tokens 同时存在才执行保存。
++func TavernFluxOutputLimit(c *gin.Context) {
++	identity := &fluxRoomIdentity{}
++	fields := identity.fields()
++	var owner *bool
++	var expected, next *int
++	fields["room_owner"], fields["expected_max_output_tokens"], fields["max_output_tokens"] = &owner, &expected, &next
++	if !fluxDecodeIssuerFields(c, fields, "role_id", "expected_max_output_tokens", "max_output_tokens") {
++		return
++	}
++	if !identity.valid() || owner == nil || (expected == nil) != (next == nil) ||
++		next != nil && (!model.ValidTavernFluxOutputLimit(*expected) || !model.ValidTavernFluxOutputLimit(*next)) {
++		fluxError(c, http.StatusBadRequest, "flux_invalid_output_limit")
++		return
++	}
++	role, ok := fluxIssuerRole(c, identity.role)
++	if !ok {
++		return
++	}
++	db := model.DB.WithContext(c.Request.Context())
++	grant, err := model.GetTavernFluxActiveRoom(db, *identity.room, fluxNow(), role)
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		fluxError(c, http.StatusConflict, "flux_room_not_active")
++		return
++	}
++	if err != nil {
++		fluxStoreError(c, err)
++		return
++	}
++	var payer *model.User
++	if grant.InviterMXID == *identity.inviter && grant.Subject == *identity.subject {
++		payer = fluxLookupPayer(c, *identity.subject)
++		if payer == nil {
++			return
++		}
++		if payer.Id != grant.PayerID {
++			fluxStoreError(c, model.ErrFluxForbidden)
++			return
++		}
++	} else if !*owner {
++		fluxStoreError(c, model.ErrFluxForbidden)
++		return
++	}
++	current := grant.OutputTokenLimit()
++	if next != nil {
++		if current != *expected {
++			fluxStoreError(c, model.ErrFluxOutputLimitChanged)
++			return
++		}
++		if *next > current {
++			if payer == nil {
++				fluxStoreError(c, model.ErrFluxForbidden)
++				return
++			}
++			// 提高档位前核验当前付款组实际渠道可核价，不创建预留也不调用模型。
++			channel, err := fluxNativeChannel(c, payer, grant.ModelID)
++			if err == nil {
++				_, err = fluxReservation(c, channel.info, common.PreConsumedQuota, *next)
++			}
++			if err != nil {
++				fluxStoreError(c, model.ErrFluxModelUnavailable)
++				return
++			}
++		}
++		if *next != current {
++			if err := model.SetTavernFluxOutputLimit(db, grant, *expected, *next, fluxNow()); err != nil {
++				fluxStoreError(c, err)
++				return
++			}
++			current = *next
++		}
++	}
++	fluxResult(c, http.StatusOK, gin.H{"max_output_tokens": current, "can_raise": payer != nil})
++}
+diff --git a/controller/tavern_flux_room_model.go b/controller/tavern_flux_room_model.go
+--- a/controller/tavern_flux_room_model.go
++++ b/controller/tavern_flux_room_model.go
+@@ -53,12 +53,12 @@
+ }
+ 
+ // fluxSelectableModel 返回已核价且当前付款组可用的专用渠道 ID；0 表示不可用，不调用供应商。
+-func fluxSelectableModel(c *gin.Context, payer *model.User, id string) int {
++func fluxSelectableModel(c *gin.Context, payer *model.User, id string, outputLimit int) int {
+ 	for _, option := range fluxPickerModels {
+ 		if id == option.ID {
+ 			channel, err := fluxNativeChannel(c, payer, id)
+ 			if err == nil {
+-				_, err = fluxReservation(c, channel.info, common.PreConsumedQuota, fluxMaxOutputTokens)
++				_, err = fluxReservation(c, channel.info, common.PreConsumedQuota, outputLimit)
+ 				if err == nil {
+ 					return channel.channel.Id
+ 				}
+@@ -104,10 +104,14 @@
+ 	if !ok {
+ 		return
+ 	}
++	outputLimit := model.TavernFluxDefaultOutputTokens
++	if grant != nil {
++		outputLimit = grant.OutputTokenLimit()
++	}
+ 	options := make([]fluxModelOption, 0, len(fluxPickerModels))
+ 	selected, configured := "", os.Getenv("TAVERN_FLUX_MODEL_ID")
+ 	for _, option := range fluxPickerModels {
+-		if fluxSelectableModel(c, payer, option.ID) != 0 {
++		if fluxSelectableModel(c, payer, option.ID, outputLimit) != 0 {
+ 			options = append(options, option)
+ 			if option.ID == configured {
+ 				selected = configured
+@@ -151,7 +155,7 @@
+ 		fluxStoreError(c, model.ErrFluxModelChanged)
+ 		return
+ 	}
+-	channelID := fluxSelectableModel(c, payer, *next)
++	channelID := fluxSelectableModel(c, payer, *next, grant.OutputTokenLimit())
+ 	if channelID == 0 {
+ 		fluxStoreError(c, model.ErrFluxModelUnavailable)
+ 		return
+diff --git a/model/tavern_flux.go b/model/tavern_flux.go
+--- a/model/tavern_flux.go
++++ b/model/tavern_flux.go
+@@ -24,13 +24,14 @@
+ )
+ 
+ var (
+-	ErrFluxForbidden        = errors.New("flux_authorization_denied")
+-	ErrFluxConflict         = errors.New("flux_room_already_authorized")
+-	ErrFluxInvalid          = errors.New("flux_invalid_authorization_state")
+-	ErrFluxModelChanged     = errors.New("flux_model_changed")
+-	ErrFluxModelUnavailable = errors.New("flux_model_unavailable")
+-	ErrFluxDuplicate        = errors.New("flux_event_already_registered")
+-	ErrFluxQuota            = errors.New("flux_room_budget_exhausted")
++	ErrFluxForbidden          = errors.New("flux_authorization_denied")
++	ErrFluxConflict           = errors.New("flux_room_already_authorized")
++	ErrFluxInvalid            = errors.New("flux_invalid_authorization_state")
++	ErrFluxOutputLimitChanged = errors.New("flux_output_limit_changed")
++	ErrFluxModelChanged       = errors.New("flux_model_changed")
++	ErrFluxModelUnavailable   = errors.New("flux_model_unavailable")
++	ErrFluxDuplicate          = errors.New("flux_event_already_registered")
++	ErrFluxQuota              = errors.New("flux_room_budget_exhausted")
+ )
+ 
+ // TavernFluxGrant 以同一行保存邀请意向、本人确认和房间激活；唯一活动房键阻止重入或替他人换付款账户。
+@@ -45,6 +46,7 @@
+ 	InviteEventID   *string `gorm:"type:varchar(255);uniqueIndex:ux_tavern_flux_grant_invite"`
+ 	PayerID         int     `gorm:"not null;default:0;index"`
+ 	ModelID         string  `gorm:"type:varchar(128);not null"`
++	MaxOutputTokens *int    `gorm:"check:chk_tavern_flux_output_tokens,max_output_tokens IN (1920, 7680)"`
+ 	Status          string  `gorm:"type:varchar(16);not null"`
+ 	QuotaLimit      int64   `gorm:"not null;default:0"`
+ 	QuotaReserved   int64   `gorm:"not null;default:0"`
+diff --git a/model/tavern_flux_output_limit.go b/model/tavern_flux_output_limit.go
+new file mode 100644
+--- /dev/null
++++ b/model/tavern_flux_output_limit.go
+@@ -0,0 +1,41 @@
++package model
++
++import "gorm.io/gorm"
++
++const TavernFluxDefaultOutputTokens = 384
++
++// ValidTavernFluxOutputLimit 只接受默认档及两个显式提高的档位。
++func ValidTavernFluxOutputLimit(value int) bool {
++	return value == TavernFluxDefaultOutputTokens || value == 1920 || value == 7680
++}
++
++// OutputTokenLimit 旧授权的 NULL 继续沿用原限额。
++func (g *TavernFluxGrant) OutputTokenLimit() int {
++	if g.MaxOutputTokens == nil {
++		return TavernFluxDefaultOutputTokens
++	}
++	return *g.MaxOutputTokens
++}
++
++// SetTavernFluxOutputLimit 只修改当前房间及角色的活动授权；expected 是看到的旧档位。
++// 调用方先核验 Matrix 房主或当前付款人权限，模型与上限的并发变化不能被覆盖。
++func SetTavernFluxOutputLimit(db *gorm.DB, grant *TavernFluxGrant, expected, next int, now int64) error {
++	if !ValidTavernFluxOutputLimit(expected) || !ValidTavernFluxOutputLimit(next) || !ValidTavernRoleID(grant.RoleID) {
++		return ErrFluxInvalid
++	}
++	var value *int
++	if next != TavernFluxDefaultOutputTokens {
++		value = &next
++	}
++	updated := db.Model(&TavernFluxGrant{}).Where(
++		"id = ? AND room_id = ? AND active_room_id = ? AND role_id = ? AND status = ? AND grant_expires_at > ? AND payer_id = ? AND model_id = ? AND COALESCE(max_output_tokens, ?) = ?",
++		grant.ID, grant.RoomID, grant.RoomID, grant.RoleID, TavernFluxActive, now, grant.PayerID, grant.ModelID, TavernFluxDefaultOutputTokens, expected,
++	).Update("max_output_tokens", value)
++	if updated.Error != nil {
++		return updated.Error
++	}
++	if updated.RowsAffected != 1 {
++		return ErrFluxOutputLimitChanged
++	}
++	return nil
++}
+diff --git a/model/tavern_flux_role_migration.go b/model/tavern_flux_role_migration.go
+--- a/model/tavern_flux_role_migration.go
++++ b/model/tavern_flux_role_migration.go
+@@ -85,6 +85,18 @@
+ 				}
+ 			}
+ 		}
++		// 新列只允许出现在已按角色隔离的授权表，且旧行必须能用 NULL 表示原档位。
++		if upgraded && entry.table == fluxGrantTable {
++			for _, column := range entry.columns {
++				if column.Name != "max_output_tokens" {
++					continue
++				}
++				if column.PK != 0 || column.NotNull != 0 || column.DefaultValue != nil {
++					return errors.New("unexpected Tavern output limit column")
++				}
++				want = append(want, column.Name)
++			}
++		}
+ 		got := fluxColumnNames(entry.columns)
+ 		slices.Sort(got)
+ 		slices.Sort(want)
+@@ -143,8 +155,11 @@
+ 			return err
+ 		}
+ 		upgraded := slices.Contains(fluxColumnNames(grants), "role_id")
+-		if err := fluxVerifyRolesSchema(tx, grants, invocations, upgraded); err != nil || upgraded {
+-			return err
++		if err := fluxVerifyRolesSchema(tx, grants, invocations, upgraded); err != nil {
++			return err
++		}
++		if upgraded {
++			return addTavernOutputLimitColumn(tx, grants)
+ 		}
+ 		var extras int64
+ 		if err := tx.Raw("SELECT COUNT(*) FROM sqlite_schema WHERE tbl_name = ? AND ((type = 'index' AND sql IS NOT NULL AND name NOT IN (?,?)) OR type = 'trigger')", fluxInvocationTable, fluxInvocationGrantIndex, fluxRecoveryIndex).Scan(&extras).Error; err != nil {
+@@ -192,6 +207,17 @@
+ 		if err != nil {
+ 			return err
+ 		}
+-		return fluxVerifyRolesSchema(tx, grants, invocations, true)
++		if err := fluxVerifyRolesSchema(tx, grants, invocations, true); err != nil {
++			return err
++		}
++		return addTavernOutputLimitColumn(tx, grants)
+ 	})
+ }
++
++// addTavernOutputLimitColumn 在当前 SQLite 迁移事务内只加一列；不回填授权或账本。
++func addTavernOutputLimitColumn(tx *gorm.DB, grants []fluxSQLiteColumn) error {
++	if slices.Contains(fluxColumnNames(grants), "max_output_tokens") {
++		return nil
++	}
++	return tx.Exec("ALTER TABLE tavern_flux_grants ADD COLUMN max_output_tokens INTEGER CHECK (max_output_tokens IN (1920, 7680))").Error
++}
+diff --git a/model/tavern_flux_room_model.go b/model/tavern_flux_room_model.go
+--- a/model/tavern_flux_room_model.go
++++ b/model/tavern_flux_room_model.go
+@@ -17,8 +17,8 @@
+ 	}
+ 	// 检查旧型号和活动房键与更新合并，避免过期、撤销、替换授权或并发编辑覆盖原选择。
+ 	scope := db.Model(&TavernFluxGrant{}).Where(
+-		"id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND grant_expires_at > ? AND payer_id = ? AND model_id = ? AND role_id = ?",
+-		grant.ID, grant.RoomID, grant.RoomID, TavernFluxActive, now, grant.PayerID, expected, grant.RoleID,
++		"id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND grant_expires_at > ? AND payer_id = ? AND model_id = ? AND role_id = ? AND COALESCE(max_output_tokens, ?) = ?",
++		grant.ID, grant.RoomID, grant.RoomID, TavernFluxActive, now, grant.PayerID, expected, grant.RoleID, TavernFluxDefaultOutputTokens, grant.OutputTokenLimit(),
+ 	).Where(&TavernFluxGrant{InviterMXID: grant.InviterMXID, Subject: grant.Subject})
+ 	// 价格先核验；实际更新还须匹配核价时的用户组和仍启用的专用渠道能力。
+ 	group := clause.Eq{Column: clause.Column{Name: "group"}, Value: payerGroup}
+diff --git a/model/tavern_flux_wallet.go b/model/tavern_flux_wallet.go
+--- a/model/tavern_flux_wallet.go
++++ b/model/tavern_flux_wallet.go
+@@ -25,9 +25,9 @@
+ var ErrTavernFluxWalletBatchEnabled = errors.New("flux_wallet_batch_unavailable")
+ 
+ // ReserveTavernFluxWallet 原子预留一个 Matrix 房间事件额度，并立即从活动授权的付款人钱包占用同额。
+-// grantID、room、event 必须匹配本次授权和事件；expectedModel 固定本次报价和下游模型。
+-func ReserveTavernFluxWallet(db *gorm.DB, grantID, room, event, expectedModel string, amount, now int64, role string) error {
+-	if !ValidTavernRoleID(role) || grantID == "" || room == "" || event == "" || expectedModel == "" {
++// grantID、room、event 匹配授权和事件；expectedModel 与 expectedLimit 固定本次模型及报价档位。
++func ReserveTavernFluxWallet(db *gorm.DB, grantID, room, event, expectedModel string, amount, now int64, role string, expectedLimit int) error {
++	if !ValidTavernRoleID(role) || grantID == "" || room == "" || event == "" || expectedModel == "" || !ValidTavernFluxOutputLimit(expectedLimit) {
+ 		return ErrFluxInvalid
+ 	}
+ 	if amount <= 0 || amount > TavernFluxMaxQuota {
+@@ -54,14 +54,14 @@
+ 			grantID, room, room, TavernFluxActive, now, role,
+ 		)
+ 		// 账本和预留同一事务；报价后已切换模型时回滚这条待写的事件，不扣钱包。
+-		scope := active.Session(&gorm.Session{}).Where("model_id = ?", expectedModel)
++		scope := active.Session(&gorm.Session{}).Where("model_id = ? AND COALESCE(max_output_tokens, ?) = ?", expectedModel, TavernFluxDefaultOutputTokens, expectedLimit)
+ 		reserve := fluxReserveRoomBudget(scope, amount).
+ 			Update("quota_reserved", gorm.Expr("quota_reserved + ?", amount))
+ 		if reserve.Error != nil {
+ 			return reserve.Error
+ 		}
+ 		var grant TavernFluxGrant
+-		if err := active.Select("payer_id", "model_id").Take(&grant).Error; err != nil {
++		if err := active.Select("payer_id", "model_id", "max_output_tokens").Take(&grant).Error; err != nil {
+ 			if errors.Is(err, gorm.ErrRecordNotFound) {
+ 				return ErrFluxForbidden
+ 			}
+@@ -69,6 +69,9 @@
+ 		}
+ 		if grant.ModelID != expectedModel {
+ 			return ErrFluxModelChanged
++		}
++		if grant.OutputTokenLimit() != expectedLimit {
++			return ErrFluxOutputLimitChanged
+ 		}
+ 		if reserve.RowsAffected != 1 {
+ 			return ErrFluxQuota
+diff --git a/router/tavern-flux-router.go b/router/tavern-flux-router.go
+--- a/router/tavern-flux-router.go
++++ b/router/tavern-flux-router.go
+@@ -14,6 +14,7 @@
+ 	issuer.POST("/invite", controller.ConfirmTavernFluxOneClick)
+ 	issuer.POST("/model-options", controller.TavernFluxModelOptions)
+ 	issuer.POST("/set-model", controller.SetTavernFluxModel)
++	issuer.POST("/output-limit", controller.TavernFluxOutputLimit)
+ 	issuer.GET("/:id", controller.GetTavernFluxIntent)
+ 	issuer.POST("/:id/activate", controller.ActivateTavernFluxIntent)
+ 	owner := flux.Group("", middleware.UserAuth())

@@ -6,7 +6,7 @@
   "base_release_lock_sha256": "859320f5b9bf3a1d90cc980f426a1b4d3a970d73ec8db008079249dbbe77e1b4",
   "patch": {
     "file": "patches/new-api-v0.13.2-pkce16-workspace-ai.patch",
-    "sha256": "e9389b58ca48c2978770cad13a8498f0bfd3c3f670c142c6c1f4fa2c589b9294"
+    "sha256": "dc73549cfddd29a51a845e6e042aca3e5e1167716e1a0fb1ead9c265add7c417"
   },
   "changed_source_files": {
     "common/json.go": {
@@ -40,6 +40,10 @@
     "router/relay-router.go": {
       "bytes": 8874,
       "sha256": "289cc877347d1f0d98899ed43675bc5952b2046815ccbd60c2da2a42bb2d32c4"
+    },
+    "controller/tavern_flux_native.go": {
+      "bytes": 19112,
+      "sha256": "d57319b866c6c7cbff77b368a9a977468fe6a3e82dfa2a056eb26bdaf4c2c6d7"
     }
   }
 }

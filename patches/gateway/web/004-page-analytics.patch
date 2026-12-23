@@ -1,0 +1,27 @@
+diff --git a/web/src/index.jsx b/web/src/index.jsx
+--- a/web/src/index.jsx
++++ b/web/src/index.jsx
+@@ -20,5 +20,6 @@
+ // 保留原控制台的静态依赖图，其他页面无需多等一次入口分块下载。
+ import './login-entry';
++import './page-analytics';
+ import React from 'react';
+ import ReactDOM from 'react-dom/client';
+ import { BrowserRouter } from 'react-router-dom';
+diff --git a/web/src/page-analytics.js b/web/src/page-analytics.js
+new file mode 100644
+--- /dev/null
++++ b/web/src/page-analytics.js
+@@ -0,0 +1,12 @@
++// 只在正式网页启用，共用适配器按固定页面类型上报，不接触模型接口、凭据或计费数据。
++if (
++  import.meta.env.VITE_UMAMI_ANALYTICS_ENABLED === 'true' &&
++  location.origin === 'https://api.pingxingxian.space'
++) {
++  const script = document.createElement('script');
++  script.id = 'pl-umami-loader';
++  script.src = 'https://stats.pingxingxian.space/pingx.js';
++  script.async = true;
++  script.referrerPolicy = 'no-referrer';
++  document.head.append(script);
++}

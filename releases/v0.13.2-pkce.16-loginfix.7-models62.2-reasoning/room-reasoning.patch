@@ -1,0 +1,340 @@
+--- a/model/tavern_flux.go
++++ b/model/tavern_flux.go
+@@ -45,6 +45,7 @@
+ 	RoomLabel       string  `gorm:"type:varchar(128);not null"`
+ 	InviteEventID   *string `gorm:"type:varchar(255);uniqueIndex:ux_tavern_flux_grant_invite"`
+ 	PayerID         int     `gorm:"not null;default:0;index"`
++	ReasoningEffort string  `gorm:"type:varchar(16);not null;default:('')"`
+ 	ModelID         string  `gorm:"type:varchar(128);not null"`
+ 	MaxOutputTokens *int    `gorm:"check:chk_tavern_flux_output_tokens,max_output_tokens IN (1920, 7680)"`
+ 	Status          string  `gorm:"type:varchar(16);not null"`
+--- a/model/tavern_flux_role_migration.go
++++ b/model/tavern_flux_role_migration.go
+@@ -89,6 +89,13 @@
+ 		// 新列只允许出现在已按角色隔离的授权表，且旧行必须能用 NULL 表示原档位。
+ 		if upgraded && entry.table == fluxGrantTable {
+ 			for _, column := range entry.columns {
++				if column.Name == "reasoning_effort" {
++					if column.PK != 0 || column.NotNull != 1 || column.DefaultValue == nil || *column.DefaultValue != "''" && *column.DefaultValue != "('')" {
++						return errors.New("unexpected Tavern reasoning effort column")
++					}
++					want = append(want, column.Name)
++					continue
++				}
+ 				if column.Name != "max_output_tokens" {
+ 					continue
+ 				}
+@@ -162,6 +169,11 @@
+ 		if upgraded {
+ 			if err := addTavernOutputLimitColumn(tx, grants); err != nil {
+ 				return err
++			}
++			if !slices.Contains(fluxColumnNames(grants), "reasoning_effort") {
++				if err := tx.Exec("ALTER TABLE tavern_flux_grants ADD COLUMN reasoning_effort VARCHAR(16) NOT NULL DEFAULT ''").Error; err != nil {
++					return err
++				}
+ 			}
+ 			return migrateTavernIndefiniteGrants(tx, time.Now().Unix())
+ 		}
+@@ -217,6 +229,11 @@
+ 		if err := addTavernOutputLimitColumn(tx, grants); err != nil {
+ 			return err
+ 		}
++		if !slices.Contains(fluxColumnNames(grants), "reasoning_effort") {
++			if err := tx.Exec("ALTER TABLE tavern_flux_grants ADD COLUMN reasoning_effort VARCHAR(16) NOT NULL DEFAULT ''").Error; err != nil {
++				return err
++			}
++		}
+ 		return migrateTavernIndefiniteGrants(tx, time.Now().Unix())
+ 	})
+ }
+--- a/model/tavern_flux_room_model.go
++++ b/model/tavern_flux_room_model.go
+@@ -52,14 +52,21 @@
+ 
+ // SetTavernFluxRoomModel 只更新同一活动授权的型号。调用方须先核实新型号及付款人渠道；
+ // expected 是操作者看到的旧型号，所有其他授权和费用字段保持不变。
+-func SetTavernFluxRoomModel(db *gorm.DB, grant *TavernFluxGrant, expected, next, payerGroup string, channelID int, now int64) error {
++func SetTavernFluxRoomModel(db *gorm.DB, grant *TavernFluxGrant, expected, next, payerGroup string, channelID int, now int64, effort ...string) error {
++	nextEffort := grant.ReasoningEffort
++	if expected != next {
++		nextEffort = ""
++	}
++	if len(effort) != 0 {
++		nextEffort = effort[0]
++	}
+ 	if expected == "" || next == "" || !ValidTavernRoleID(grant.RoleID) || grant.PayerID <= 0 || payerGroup == "" || channelID <= 0 || !grant.validAuthorizedLimit() {
+ 		return ErrFluxInvalid
+ 	}
+ 	// 检查旧型号和活动房键与更新合并，避免过期、撤销、替换授权或并发编辑覆盖原选择。
+ 	scope := db.Model(&TavernFluxGrant{}).Where(
+-		"id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND "+TavernFluxActiveDeadlineSQL+" AND payer_id = ? AND model_id = ? AND role_id = ? AND COALESCE(max_output_tokens, ?) = ?",
+-		grant.ID, grant.RoomID, grant.RoomID, TavernFluxActive, now, grant.PayerID, expected, grant.RoleID, TavernFluxDefaultOutputTokens, grant.OutputTokenLimit(),
++		"id = ? AND room_id = ? AND active_room_id = ? AND status = ? AND "+TavernFluxActiveDeadlineSQL+" AND payer_id = ? AND model_id = ? AND role_id = ? AND reasoning_effort = ? AND COALESCE(max_output_tokens, ?) = ?",
++		grant.ID, grant.RoomID, grant.RoomID, TavernFluxActive, now, grant.PayerID, expected, grant.RoleID, grant.ReasoningEffort, TavernFluxDefaultOutputTokens, grant.OutputTokenLimit(),
+ 	).Where(&TavernFluxGrant{InviterMXID: grant.InviterMXID, Subject: grant.Subject})
+ 	// 价格先核验；实际更新还须匹配核价时的用户组和仍启用的专用渠道能力。
+ 	group := clause.Eq{Column: clause.Column{Name: "group"}, Value: payerGroup}
+@@ -68,7 +75,7 @@
+ 		Where("EXISTS (?)", dbScope.Model(&User{}).Select("1").Where("id = ? AND status = ?", grant.PayerID, common.UserStatusEnabled).Where(group)).
+ 		Where("EXISTS (?)", dbScope.Model(&Ability{}).Select("1").Where("model = ? AND channel_id = ? AND enabled = ?", next, channelID, true).Where(group)).
+ 		Where("EXISTS (?)", dbScope.Model(&Channel{}).Select("1").Where("id = ? AND status = ? AND type = ?", channelID, common.ChannelStatusEnabled, constant.ChannelTypeOpenAI))
+-	if expected == next {
++	if expected == next && nextEffort == grant.ReasoningEffort {
+ 		// 同一选择的无写操作也要通过同一授权和旧型号核对。
+ 		var found TavernFluxGrant
+ 		err := scope.Select("id").Take(&found).Error
+@@ -77,7 +84,7 @@
+ 		}
+ 		return err
+ 	}
+-	changed := scope.Update("model_id", next)
++	changed := scope.Updates(map[string]any{"model_id": next, "reasoning_effort": nextEffort})
+ 	if changed.Error != nil {
+ 		return changed.Error
+ 	}
+--- a/model/tavern_flux_one_click.go
++++ b/model/tavern_flux_one_click.go
+@@ -33,7 +33,7 @@
+ 
+ // ConfirmTavernFluxOneClick 仅供受信邀请入口，将首次确认和重试核对固定到同一已绑定钱包及原生上限。
+ // 默认零仅由此入口写入已确认状态；重试不续期，不接管现有活动房，不改变原付款人或额度。
+-func ConfirmTavernFluxOneClick(db *gorm.DB, room, inviter, subject, label, model, request string, payerID int, limit, now int64, modelAvailable bool, role string) (*TavernFluxGrant, error) {
++func ConfirmTavernFluxOneClick(db *gorm.DB, room, inviter, subject, label, model, request string, payerID int, limit, now int64, modelAvailable bool, role string, effort ...string) (*TavernFluxGrant, error) {
+ 	if !ValidTavernRoleID(role) || payerID <= 0 || limit < 0 || limit > TavernFluxMaxQuota {
+ 		return nil, ErrFluxInvalid
+ 	}
+@@ -41,6 +41,9 @@
+ 		ID: tavernFluxOneClickID(room, inviter, request, role), RoomID: room, RoleID: role, InviterMXID: inviter,
+ 		Subject: subject, RoomLabel: label, ModelID: model, PayerID: payerID, Status: TavernFluxConfirmed,
+ 		QuotaLimit: limit, IntentExpiresAt: now + TavernFluxIntentTTL, GrantExpiresAt: now + TavernFluxGrantTTL,
++	}
++	if len(effort) != 0 {
++		candidate.ReasoningEffort = effort[0]
+ 	}
+ 	var out *TavernFluxGrant
+ 	err := db.Transaction(func(tx *gorm.DB) error {
+@@ -65,7 +68,7 @@
+ 		}
+ 		// 已活动的同一邀请重放不得重新应用发起时的型号，也不要求旧型号仍可选。
+ 		if grant.Status == TavernFluxConfirmed {
+-			if grant.ModelID != model {
++			if grant.ModelID != model || grant.ReasoningEffort != candidate.ReasoningEffort {
+ 				return ErrFluxModelChanged
+ 			}
+ 			if !modelAvailable {
+--- a/controller/tavern_flux_one_click.go
++++ b/controller/tavern_flux_one_click.go
+@@ -23,7 +23,7 @@
+ 	fluxRoomIdentity
+ 	label, request *string
+ 	limit          *int64
+-	model          json.RawMessage
++	model, effort  json.RawMessage
+ }
+ 
+ // decodeExactFluxFields 检查键名、重复、额外数据及大小；各入口另明确允许缺失的字段和空值。
+@@ -73,7 +73,8 @@
+ 	body := &fluxOneClickInput{}
+ 	fields := body.fields()
+ 	fields["room_label"], fields["request_id"], fields["limit_usd_micros"], fields["model_id"] = &body.label, &body.request, &body.limit, &body.model
+-	if !decodeExactFluxFields(c, fields, "model_id", "role_id") || !body.valid() || body.label == nil || body.request == nil || body.limit == nil {
++	fields["reasoning_effort"] = &body.effort
++	if !decodeExactFluxFields(c, fields, "model_id", "role_id", "reasoning_effort") || !body.valid() || body.label == nil || body.request == nil || body.limit == nil {
+ 		fluxError(c, http.StatusBadRequest, "flux_invalid_invite")
+ 		return
+ 	}
+@@ -91,6 +92,11 @@
+ 		fluxError(c, http.StatusBadRequest, "flux_invalid_invite")
+ 		return
+ 	}
++	effort, valid := fluxDecodeEffort(body.effort)
++	if !valid || !fluxValidEffort(selected, effort) {
++		fluxError(c, http.StatusBadRequest, "flux_invalid_invite")
++		return
++	}
+ 	limit, ok := fluxOneClickQuota(*body.limit, common.QuotaPerUnit)
+ 	if !ok {
+ 		fluxError(c, http.StatusBadRequest, "flux_invalid_quota_limit")
+@@ -103,7 +109,7 @@
+ 	// 旧 Synapse 不传型号时仍以配置的默认型号发起；显式选择必须当前可定价。
+ 	modelAvailable := len(body.model) == 0 || fluxSelectableModel(c, payer, selected, model.TavernFluxDefaultOutputTokens) != 0
+ 	g, err := model.ConfirmTavernFluxOneClick(model.DB.WithContext(c.Request.Context()), *body.room, *body.inviter,
+-		*body.subject, label, selected, *body.request, payer.Id, limit, fluxNow(), modelAvailable, role)
++		*body.subject, label, selected, *body.request, payer.Id, limit, fluxNow(), modelAvailable, role, effort)
+ 	if err != nil {
+ 		fluxStoreError(c, err)
+ 		return
+--- a/controller/tavern_flux_room_model.go
++++ b/controller/tavern_flux_room_model.go
+@@ -37,6 +37,31 @@
+ 	{"gpt-6.1-terra", "GPT-6.1 Terra"},
+ 	{model.ChatSolModel, "GPT-6.2 Sol"},
+ 	{model.ChatAstraModel, "GPT-6.2 Astra"},
++}
++
++// fluxDecodeEffort 接受缺失和空字符串作为模型默认，拒绝 null 与其他类型。
++func fluxDecodeEffort(raw json.RawMessage) (string, bool) {
++	if len(raw) == 0 {
++		return "", true
++	}
++	var value string
++	err := json.Unmarshal(raw, &value)
++	return value, err == nil && string(raw) != "null"
++}
++
++// fluxValidEffort 只开放已核实的 6.2 档位；其余模型仍可使用自己的默认设置。
++func fluxValidEffort(id, effort string) bool {
++	if effort == "" {
++		return true
++	}
++	if id != model.ChatSolModel && id != model.ChatAstraModel {
++		return false
++	}
++	switch effort {
++	case "low", "medium", "high", "xhigh", "max":
++		return true
++	}
++	return false
+ }
+ 
+ // fluxLookupPayer 只解析当前已启用的主站绑定，不建账号、不读订阅，也不会写钱包。
+@@ -127,6 +152,9 @@
+ 		selected = grant.ModelID
+ 	}
+ 	result := gin.H{"options": options, "selected_model_id": selected, "can_edit": grant != nil}
++	if grant != nil && grant.ReasoningEffort != "" {
++		result["reasoning_effort"] = grant.ReasoningEffort
++	}
+ 	if grant == nil && invite != nil {
+ 		renewal, err := model.FindTavernFluxRenewal(model.DB.WithContext(c.Request.Context()), *identity.room, role, *invite, *identity.inviter, *identity.subject, payer.Id, fluxNow())
+ 		if err == nil {
+@@ -182,9 +210,11 @@
+ func SetTavernFluxModel(c *gin.Context) {
+ 	identity := &fluxRoomIdentity{}
+ 	var expected, next *string
++	var expectedEffort, effort json.RawMessage
+ 	fields := identity.fields()
+ 	fields["expected_model_id"], fields["model_id"] = &expected, &next
+-	if !decodeExactFluxFields(c, fields, "role_id") || !identity.valid() || next == nil || expected == nil ||
++	fields["expected_reasoning_effort"], fields["reasoning_effort"] = &expectedEffort, &effort
++	if !decodeExactFluxFields(c, fields, "role_id", "expected_reasoning_effort", "reasoning_effort") || !identity.valid() || next == nil || expected == nil ||
+ 		!fluxModelID.MatchString(*expected) || !fluxModelID.MatchString(*next) {
+ 		fluxError(c, http.StatusBadRequest, "flux_invalid_invite")
+ 		return
+@@ -205,7 +235,14 @@
+ 		fluxError(c, http.StatusConflict, "flux_room_not_active")
+ 		return
+ 	}
+-	if grant.ModelID != *expected {
++	oldEffort, oldValid := fluxDecodeEffort(expectedEffort)
++	newEffort, newValid := fluxDecodeEffort(effort)
++	explicit := len(effort) != 0
++	if explicit != (len(expectedEffort) != 0) || !oldValid || !newValid || !fluxValidEffort(*next, newEffort) {
++		fluxError(c, http.StatusBadRequest, "flux_invalid_invite")
++		return
++	}
++	if grant.ModelID != *expected || explicit && oldEffort != grant.ReasoningEffort {
+ 		fluxStoreError(c, model.ErrFluxModelChanged)
+ 		return
+ 	}
+@@ -214,9 +251,17 @@
+ 		fluxStoreError(c, model.ErrFluxModelUnavailable)
+ 		return
+ 	}
+-	if err := model.SetTavernFluxRoomModel(model.DB.WithContext(c.Request.Context()), grant, *expected, *next, payer.Group, channelID, fluxNow()); err != nil {
+-		fluxStoreError(c, err)
+-		return
+-	}
+-	fluxResult(c, http.StatusOK, gin.H{"model_id": *next})
+-}
++	var selection []string
++	if explicit {
++		selection = []string{newEffort}
++	}
++	if err := model.SetTavernFluxRoomModel(model.DB.WithContext(c.Request.Context()), grant, *expected, *next, payer.Group, channelID, fluxNow(), selection...); err != nil {
++		fluxStoreError(c, err)
++		return
++	}
++	result := gin.H{"model_id": *next}
++	if explicit {
++		result["reasoning_effort"] = newEffort
++	}
++	fluxResult(c, http.StatusOK, result)
++}
+--- a/controller/tavern_flux_native.go
++++ b/controller/tavern_flux_native.go
+@@ -245,13 +245,17 @@
+ 	return result
+ }
+ 
+-func fluxNativeCompletion(c *gin.Context, provider *fluxChannel, input *fluxModelInput, inputBound, outputBound int) (*fluxModelOutput, *dto.OpenAIStandardUsage, int, error) {
++func fluxNativeCompletion(c *gin.Context, provider *fluxChannel, input *fluxModelInput, inputBound, outputBound int, effort string) (*fluxModelOutput, *dto.OpenAIStandardUsage, int, error) {
+ 	if provider.info.OpenAIStandardPolicy != "" {
+ 		// 原厂模型使用原生 Chat Completion 上限字段，避免使用旧的 max_tokens 形式。
+ 		input.MaxTokens = nil
+ 		input.MaxCompletionTokens = &outputBound
+ 	}
+-	data, err := json.Marshal(input)
++	// 档位只来自预留时确认的房间授权，不接受 Bot 在入站请求中指定。
++	data, err := json.Marshal(struct {
++		*fluxModelInput
++		Effort string `json:"reasoning_effort,omitempty"`
++	}{input, effort})
+ 	if err != nil {
+ 		return nil, nil, 0, errors.New("flux_model_encoding_failed")
+ 	}
+@@ -391,12 +395,12 @@
+ 		fluxError(c, http.StatusServiceUnavailable, "flux_native_price_unavailable")
+ 		return
+ 	}
+-	if err := model.ReserveTavernFluxWallet(model.DB.WithContext(c.Request.Context()), grant.ID, grant.RoomID, eventID, grant.ModelID, int64(reserved), fluxNow(), grant.RoleID, limit); err != nil {
++	if err := model.ReserveTavernFluxWallet(model.DB.WithContext(c.Request.Context()), grant.ID, grant.RoomID, eventID, grant.ModelID, int64(reserved), fluxNow(), grant.RoleID, limit, grant.ReasoningEffort); err != nil {
+ 		fluxStoreError(c, err)
+ 		return
+ 	}
+ 	started := time.Now()
+-	result, usage, providerStatus, err := fluxNativeCompletion(c, provider, input, inputBound, outputBound)
++	result, usage, providerStatus, err := fluxNativeCompletion(c, provider, input, inputBound, outputBound, grant.ReasoningEffort)
+ 	elapsed := time.Since(started)
+ 	if err != nil {
+ 		var detail *fluxReplyDiagnostic
+--- a/model/tavern_flux_wallet.go
++++ b/model/tavern_flux_wallet.go
+@@ -26,7 +26,11 @@
+ 
+ // ReserveTavernFluxWallet 原子预留一个 Matrix 房间事件额度，并立即从活动授权的付款人钱包占用同额。
+ // grantID、room、event 匹配授权和事件；expectedModel 与 expectedLimit 固定本次模型及报价档位。
+-func ReserveTavernFluxWallet(db *gorm.DB, grantID, room, event, expectedModel string, amount, now int64, role string, expectedLimit int) error {
++func ReserveTavernFluxWallet(db *gorm.DB, grantID, room, event, expectedModel string, amount, now int64, role string, expectedLimit int, effort ...string) error {
++	var expectedEffort string
++	if len(effort) != 0 {
++		expectedEffort = effort[0]
++	}
+ 	if !ValidTavernRoleID(role) || grantID == "" || room == "" || event == "" || expectedModel == "" || !ValidTavernFluxOutputLimit(expectedLimit) {
+ 		return ErrFluxInvalid
+ 	}
+@@ -54,20 +58,20 @@
+ 			grantID, room, room, TavernFluxActive, now, role,
+ 		)
+ 		// 账本和预留同一事务；报价后已切换模型时回滚这条待写的事件，不扣钱包。
+-		scope := active.Session(&gorm.Session{}).Where("model_id = ? AND COALESCE(max_output_tokens, ?) = ?", expectedModel, TavernFluxDefaultOutputTokens, expectedLimit)
++		scope := active.Session(&gorm.Session{}).Where("model_id = ? AND reasoning_effort = ? AND COALESCE(max_output_tokens, ?) = ?", expectedModel, expectedEffort, TavernFluxDefaultOutputTokens, expectedLimit)
+ 		reserve := fluxReserveRoomBudget(scope, amount).
+ 			Update("quota_reserved", gorm.Expr("quota_reserved + ?", amount))
+ 		if reserve.Error != nil {
+ 			return reserve.Error
+ 		}
+ 		var grant TavernFluxGrant
+-		if err := active.Select("payer_id", "model_id", "max_output_tokens").Take(&grant).Error; err != nil {
++		if err := active.Select("payer_id", "model_id", "max_output_tokens", "reasoning_effort").Take(&grant).Error; err != nil {
+ 			if errors.Is(err, gorm.ErrRecordNotFound) {
+ 				return ErrFluxForbidden
+ 			}
+ 			return err
+ 		}
+-		if grant.ModelID != expectedModel {
++		if grant.ModelID != expectedModel || grant.ReasoningEffort != expectedEffort {
+ 			return ErrFluxModelChanged
+ 		}
+ 		if grant.OutputTokenLimit() != expectedLimit {

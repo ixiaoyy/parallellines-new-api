@@ -1,0 +1,70 @@
+diff --git a/controller/tavern_flux_native_test.go b/controller/tavern_flux_native_test.go
+--- a/controller/tavern_flux_native_test.go
++++ b/controller/tavern_flux_native_test.go
+@@ -1,7 +1,9 @@
+ package controller
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
++	"fmt"
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+@@ -11,6 +13,7 @@
+ 	"github.com/QuantumNous/new-api/common"
+ 	"github.com/QuantumNous/new-api/constant"
+ 	"github.com/QuantumNous/new-api/model"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
+ 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/glebarez/sqlite"
+@@ -378,3 +381,48 @@
+ 		t.Fatal("revoking Sakana interfered with Flux")
+ 	}
+ }
++
++// TestTavernFluxNativeReplyDiagnostic 用模拟上游验证失败日志不泄露内容，也不为成功响应新增日志。
++func TestTavernFluxNativeReplyDiagnostic(t *testing.T) {
++	oldHTTP, oldWriter := fluxNativeHTTP, gin.DefaultErrorWriter
++	var logs bytes.Buffer
++	gin.DefaultErrorWriter = &logs
++	t.Cleanup(func() { fluxNativeHTTP, gin.DefaultErrorWriter = oldHTTP, oldWriter })
++	const prefix = `{"id":"fixture","object":"chat.completion","model":"fixture-model","choices":[{"index":0,`
++	const suffix = `}],"usage":{"prompt_tokens":16,"completion_tokens":2,"total_tokens":18}}`
++	for _, tc := range []struct {
++		name, fields, want string
++	}{
++		{"reasoning without content", `"finish_reason":"length","message":{"role":"assistant","reasoning_content":"private-reasoning"}`, "completion_tokens=2 finish_reason=length message_type=object content=missing reasoning=true tools=false refusal=false"},
++		{"null with refusal", `"finish_reason":"content_filter","message":{"role":"assistant","content":null,"refusal":"private-refusal"}`, "content=null reasoning=false tools=false refusal=true"},
++		{"empty", `"finish_reason":"stop","message":{"role":"assistant","content":""}`, "content=empty"},
++		{"blank", `"finish_reason":"stop","message":{"role":"assistant","content":"  "}`, "content=blank"},
++		{"wrong type", `"finish_reason":"private-finish","message":{"role":"assistant","content":[{"text":"private-text"}],"tool_calls":[{"id":"private-tool"}]}`, "finish_reason=other message_type=object content=array reasoning=false tools=true refusal=false"},
++		{"success", `"finish_reason":"stop","message":{"role":"assistant","content":"private-answer"}`, ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			logs.Reset()
++			raw := prefix + tc.fields + suffix
++			fluxNativeHTTP = &http.Client{Transport: fluxFixtureTransport(func(_ *http.Request) (*http.Response, error) {
++				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(raw)),
++					Header: http.Header{"Content-Type": {"application/json"}}}, nil
++			})}
++			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
++			ctx.Request = httptest.NewRequest(http.MethodPost, "/", nil)
++			provider := &fluxChannel{info: &relaycommon.RelayInfo{}, channel: &model.Channel{Key: "fixture-key"}, endpoint: "https://fixture.example"}
++			result, _, status, err := fluxNativeCompletion(ctx, provider, &fluxModelInput{Model: "fixture-model"}, 32, 8)
++			if tc.want == "" {
++				if err != nil || status != http.StatusOK || result == nil || result.Choices[0].Message.Content != "private-answer" || logs.Len() != 0 {
++					t.Fatalf("successful request changed: status=%d error=%v logs=%q", status, err, logs.String())
++				}
++				return
++			}
++			text := logs.String()
++			if err == nil || err.Error() != "flux_model_plain_text_reply_required" || status != http.StatusOK ||
++				!strings.Contains(text, fmt.Sprintf("provider_status=200 response_bytes=%d", len(raw))) ||
++				!strings.Contains(text, tc.want) || strings.Contains(text, "private-") || strings.Contains(text, "fixture-key") {
++				t.Fatalf("unexpected failure diagnostic: status=%d error=%v logs=%q", status, err, text)
++			}
++		})
++	}
++}

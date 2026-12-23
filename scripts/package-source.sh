@@ -10,6 +10,7 @@ printf '%s  %s\n' "$patch_sha" patches/new-api-v0.13.2-pkce-oauth-relay-billing.
 mkdir -p dist
 # Recreate from verified inputs, never package the working/build/runtime tree.
 staging=$(mktemp -d .build/source-release.XXXXXX)
+trap 'rm -rf -- "$staging"' EXIT
 unzip -q .build/upstream.zip -d "$staging"
 source_dir="$staging/new-api-$source_commit"
 GIT_CEILING_DIRECTORIES="$PWD/$staging" git -C "$source_dir" apply --check "$PWD/patches/new-api-v0.13.2-pkce-oauth-relay-billing.patch"

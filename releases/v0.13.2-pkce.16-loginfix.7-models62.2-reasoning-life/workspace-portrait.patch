@@ -1,0 +1,116 @@
+diff --git a/middleware/workspace_image.go b/middleware/workspace_image.go
+--- a/middleware/workspace_image.go
++++ b/middleware/workspace_image.go
+@@ -14,6 +14,7 @@
+ )
+ 
+ const WorkspaceImagePath = "/workspace-ai/internal/v1/images/edits"
++const WorkspaceGenerationPath = "/workspace-ai/internal/v1/images/generations"
+ const WorkspaceImageModel = "pl-life-image"
+ const WorkspaceImageQuota = "workspace_image_quota"
+ 
+@@ -68,11 +69,33 @@
+ 	return buf.Bytes(), w.FormDataContentType(), nil
+ }
+ 
++// workspaceGeneration 只接受单张文生图或空报价。不给调用方模型选择权，也不允许夹带参考图。
++func workspaceGeneration(c *gin.Context, body []byte) ([]byte, error) {
++	var input struct {
++		Quote  bool   `json:"quote"`
++		Quota  int    `json:"quota"`
++		Prompt string `json:"prompt"`
++	}
++	if err := common.DecodeStrictJSON(bytes.NewReader(body), &input); err != nil {
++		return nil, err
++	}
++	if input.Quote {
++		if input.Quota != 0 || input.Prompt != "" {
++			return nil, http.ErrNotSupported
++		}
++	} else if input.Quota <= 0 || len(input.Prompt) > 8192 || strings.TrimSpace(input.Prompt) == "" {
++		return nil, http.ErrNotSupported
++	}
++	c.Set(WorkspaceImageQuota, input.Quota)
++	return common.Marshal(gin.H{"model": WorkspaceImageModel, "size": "1024x1024", "n": 1, "prompt": input.Prompt})
++}
++
+ // WorkspaceImageLimit 在原生 TokenAuth 后仅授权该次图片请求，不扩展已存凭据或聊天白名单。
+ func WorkspaceImageLimit(c *gin.Context) {
+ 	v, _ := c.Get(workspaceAIIdentityKey)
+ 	identity, ok := v.(chatOAuthIdentity)
+-	if !ok || identity.userID != c.GetInt("id") || identity.tokenID != c.GetInt("token_id") || c.Request.URL.Path != "/v1/images/edits" {
++	if !ok || identity.userID != c.GetInt("id") || identity.tokenID != c.GetInt("token_id") ||
++		(c.Request.URL.Path != "/v1/images/edits" && c.Request.URL.Path != "/v1/images/generations") {
+ 		c.AbortWithStatus(http.StatusForbidden)
+ 		return
+ 	}
+diff --git a/middleware/workspace_ai.go b/middleware/workspace_ai.go
+--- a/middleware/workspace_ai.go
++++ b/middleware/workspace_ai.go
+@@ -143,7 +143,8 @@
+ 		return
+ 	}
+ 	imageEdit := c.Request.RequestURI == WorkspaceImagePath && os.Getenv("WORKSPACE_IMAGE_ENABLED") == "true"
+-	if (!imageEdit && c.Request.RequestURI != WorkspaceAIPath) || c.GetHeader("Content-Type") != "application/json" {
++	imageGeneration := c.Request.RequestURI == WorkspaceGenerationPath && os.Getenv("WORKSPACE_IMAGE_ENABLED") == "true"
++	if (!imageEdit && !imageGeneration && c.Request.RequestURI != WorkspaceAIPath) || c.GetHeader("Content-Type") != "application/json" {
+ 		c.AbortWithStatus(http.StatusBadRequest)
+ 		return
+ 	}
+@@ -157,6 +158,8 @@
+ 	limit := int64(workspaceMaxRequestBytes)
+ 	if imageEdit {
+ 		limit = 448 * 1024
++	} else if imageGeneration {
++		limit = 16 * 1024
+ 	}
+ 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
+ 	if err != nil || int64(len(body)) > limit {
+@@ -173,6 +176,13 @@
+ 			return
+ 		}
+ 		canonical, media, err = workspaceImageForm(c, body)
++	} else if imageGeneration {
++		path = "/v1/images/generations"
++		if !utf8.Valid(body) {
++			c.AbortWithStatus(http.StatusBadRequest)
++			return
++		}
++		canonical, err = workspaceGeneration(c, body)
+ 	} else {
+ 		var message workspaceRequest
+ 		if !utf8.Valid(body) || common.DecodeStrictJSON(bytes.NewReader(body), &message) != nil ||
+diff --git a/router/relay-router.go b/router/relay-router.go
+--- a/router/relay-router.go
++++ b/router/relay-router.go
+@@ -22,11 +22,13 @@
+ 		middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+ 			controller.Relay(c, types.RelayFormatOpenAI)
+ 		})
+-	router.POST(middleware.WorkspaceImagePath, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(),
+-		middleware.WorkspaceAIAuth, middleware.TokenAuth(), middleware.WorkspaceImageLimit, middleware.WorkspaceWalletOnly,
+-		middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+-			controller.Relay(c, types.RelayFormatOpenAIImage)
+-		})
++	for _, path := range []string{middleware.WorkspaceImagePath, middleware.WorkspaceGenerationPath} {
++		router.POST(path, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(),
++			middleware.WorkspaceAIAuth, middleware.TokenAuth(), middleware.WorkspaceImageLimit, middleware.WorkspaceWalletOnly,
++			middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
++				controller.Relay(c, types.RelayFormatOpenAIImage)
++			})
++	}
+ 	// https://platform.openai.com/docs/api-reference/introduction
+ 	modelsRouter := router.Group("/v1/models")
+ 	modelsRouter.Use(middleware.RouteTag("relay"))
+diff --git a/relay/image_handler.go b/relay/image_handler.go
+--- a/relay/image_handler.go
++++ b/relay/image_handler.go
+@@ -81,7 +81,7 @@
+ 				}
+ 			}
+ 
+-			if common.DebugEnabled {
++			if _, privateImage := common.GetContextKey(c, constant.ContextKeyWorkspaceAIIdentity); common.DebugEnabled && !privateImage {
+ 				logger.LogDebug(c, fmt.Sprintf("image request body: %s", string(jsonData)))
+ 			}
+ 			requestBody = bytes.NewBuffer(jsonData)

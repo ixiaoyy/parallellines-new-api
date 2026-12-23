@@ -22,6 +22,12 @@ python releases/v0.13.2-pkce.16/release.py build --source <new-dir>/source --cac
 使用已有 Go 1.26.1 和缓存（必要时设置 `GOMODCACHE` 和 `GOCACHE`）。构建不联网、不重建前端，并从 Linux amd64 二进制核对嵌入的前端资源。
 独立测试补丁 `patches/new-api-v0.13.2-pkce16-workspace-ai-tests.patch` 只应用到单独的测试展开目录，不纳入生产源码配方。
 
+## Tavern 响应排障
+
+Tavern 上游返回有界的 JSON 响应、但网关校验失败时，按请求 ID 查 `tavern_flux_reply_shape`。日志包含上游状态码、响应字节数、候选数量、预定义结束原因、`message.content` 状态、推理/工具/拒答标记和输出 token 数（无法解析时记 `unknown`）。不记录原始 JSON、聊天正文、推理文本、工具参数或凭据；不为成功响应新增日志。未读完的响应和非 JSON 响应仍使用原有错误日志。
+
+在已通过 `release.py prepare` 的测试展开目录应用 `patches/new-api-v0.13.2-pkce16-tavern-reply-diagnostics-tests.patch`，执行 `go test -mod=readonly ./controller -run '^TestTavernFluxNativeReplyDiagnostic$' -count=1`。测试补丁不进入生产源码配方。
+
 镜像使用同目录的 `Dockerfile.runtime`，构建上下文为 `release.py build` 的输出目录。先核对构建回执与二进制，镜像须记录实际发布源码提交和不可变镜像 ID；不要把本地未提交候选标成正式发布。Docker 构建或上传单独按获准环境执行。
 
 ## 后续启用与退回

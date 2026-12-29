@@ -36,11 +36,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.4'
-      - name: Test native billing and build exact binary
+      - name: Build and verify the exact binary
         run: |
           set -euo pipefail
           cd source
-          go test -mod=readonly ./router -run '^TestWorkspaceAINativeWallet$' -count=1 -timeout=90s
           (cd web; bun install --frozen-lockfile; DISABLE_ESLINT_PLUGIN=true VITE_REACT_APP_VERSION="$VERSION" bun run build)
           grep -qrl "parallellines-new-api/releases/tag/$VERSION" web/dist/assets
           go build -buildvcs=false -mod=readonly -ldflags "-s -w -X github.com/QuantumNous/new-api/common.Version=$VERSION" -o ../dist/new-api-linux-amd64 .

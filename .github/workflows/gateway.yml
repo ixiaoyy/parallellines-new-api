@@ -13,7 +13,6 @@ on:
       - 'patches/externalweb/**'
       - 'scripts/prepare-external-web.py'
       - 'Dockerfile.runtime'
-      - '.github/workflows/gateway.yml'
 
 permissions:
   contents: read
@@ -53,7 +52,7 @@ jobs:
               git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "$@" || rc=$?
               case "$rc" in 0) echo false;; 1) echo true;; *) exit "$rc";; esac
             }
-            common=(scripts/prepare-external-web.py .github/workflows/gateway.yml)
+            common=(scripts/prepare-external-web.py)
             web=$(changed patches/gateway/web "${common[@]}")
             server=$(changed patches/gateway/server patches/externalweb Dockerfile.runtime "${common[@]}")
           fi

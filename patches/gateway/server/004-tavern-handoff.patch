@@ -1,0 +1,474 @@
+diff --git a/model/tavern_flux.go b/model/tavern_flux.go
+--- a/model/tavern_flux.go
++++ b/model/tavern_flux.go
+@@ -36,6 +36,8 @@
+ 
+ // TavernFluxGrant 以同一行保存邀请意向、本人确认和房间激活；唯一活动房键阻止重入或替他人换付款账户。
+ type TavernFluxGrant struct {
++	// 仅装载已接力的活动授权，不映射到旧账表。
++	handoff         *TavernFluxHandoff
+ 	ID              string  `gorm:"type:varchar(64);primaryKey"`
+ 	RoomID          string  `gorm:"type:varchar(255);not null;uniqueIndex:ux_tavern_flux_grant_invite"`
+ 	ActiveRoomID    *string `gorm:"type:varchar(255);uniqueIndex:ux_tavern_flux_grant_active_role_room,priority:1"`
+@@ -262,6 +264,9 @@
+ 	if g.RoleID != role || g.RoomID != room || g.PayerID <= 0 || !g.validAuthorizedLimit() {
+ 		return nil, ErrFluxInvalid
+ 	}
++	if err := g.attachHandoff(db); err != nil {
++		return nil, err
++	}
+ 	return &g, nil
+ }
+ 
+diff --git a/model/tavern_flux_role_migration.go b/model/tavern_flux_role_migration.go
+--- a/model/tavern_flux_role_migration.go
++++ b/model/tavern_flux_role_migration.go
+@@ -139,12 +139,15 @@
+ 	return fluxVerifyIndex(db, fluxGrantTable, fluxActiveRoleIndex, true, "active_room_id", "role_id")
+ }
+ 
+-// MigrateTavernFlux 只迁移两个专用表；SQLite 事务内保留所有原授权、事件与占资。
++// MigrateTavernFlux 只迁移角色专用表；SQLite 事务内保留所有原授权、事件与占资。
+ // 半迁移、未知旧结构、额外触发器或可能丢失的事件表索引均停止，不尝试自动修复。
+ func MigrateTavernFlux(db *gorm.DB) error {
+ 	return db.Transaction(func(tx *gorm.DB) error {
+ 		if tx.Dialector.Name() != "sqlite" {
+ 			return errors.New("Tavern role upgrade requires SQLite")
++		}
++		if err := migrateFluxHandoffs(tx); err != nil {
++			return err
+ 		}
+ 		m := tx.Migrator()
+ 		hasGrants, hasInvocations := m.HasTable(&TavernFluxGrant{}), m.HasTable(&TavernFluxInvocation{})
+diff --git a/controller/tavern_flux_native.go b/controller/tavern_flux_native.go
+--- a/controller/tavern_flux_native.go
++++ b/controller/tavern_flux_native.go
+@@ -429,8 +429,8 @@
+ 		// 额度参数越界也会返回 ErrFluxQuota；不能把它、摘要或结算故障误报给付款人。
+ 		if !summary && input.picture == "" && reserved > 0 && reserved <= model.TavernFluxMaxQuota && errors.Is(err, model.ErrFluxQuota) &&
+ 			c.GetHeader("X-Tavern-Payer-Notice") == "1" && grant.PayerID == payer.Id && payer.Id > 0 &&
+-			fluxSubject.MatchString(grant.Subject) && grant.InviterMXID == "@pl_"+grant.Subject+":"+fluxMatrixServer {
+-			c.Header("X-Tavern-Notice-Payer", grant.InviterMXID)
++			fluxSubject.MatchString(grant.Subject) && grant.CurrentPayerMXID() == "@pl_"+grant.Subject+":"+fluxMatrixServer {
++			c.Header("X-Tavern-Notice-Payer", grant.CurrentPayerMXID())
+ 		}
+ 		// 保留原有 402、错误码和 no-store 响应；不把身份写入模型请求或账单。
+ 		fluxStoreError(c, err)
+diff --git a/controller/tavern_flux_room_model.go b/controller/tavern_flux_room_model.go
+--- a/controller/tavern_flux_room_model.go
++++ b/controller/tavern_flux_room_model.go
+@@ -104,7 +104,7 @@
+ 		fluxStoreError(c, err)
+ 		return nil, false
+ 	}
+-	if grant.PayerID != payer.Id || grant.InviterMXID != *identity.inviter || grant.Subject != *identity.subject {
++	if grant.PayerID != payer.Id || grant.CurrentPayerMXID() != *identity.inviter || grant.Subject != *identity.subject {
+ 		fluxStoreError(c, model.ErrFluxForbidden)
+ 		return nil, false
+ 	}
+@@ -152,6 +152,10 @@
+ 		selected = grant.ModelID
+ 	}
+ 	result := gin.H{"options": options, "selected_model_id": selected, "can_edit": grant != nil}
++	// 仅对实际接手的付款人返回重新授权的时间边界，旧响应保持不变。
++	if grant != nil && grant.SponsorSinceMS() > 0 {
++		result["summary_after_ms"] = grant.SponsorSinceMS()
++	}
+ 	if grant != nil && grant.ReasoningEffort != "" {
+ 		result["reasoning_effort"] = grant.ReasoningEffort
+ 	}
+diff --git a/controller/tavern_flux_output_limit.go b/controller/tavern_flux_output_limit.go
+--- a/controller/tavern_flux_output_limit.go
++++ b/controller/tavern_flux_output_limit.go
+@@ -41,7 +41,7 @@
+ 		return
+ 	}
+ 	var payer *model.User
+-	if grant.InviterMXID == *identity.inviter && grant.Subject == *identity.subject {
++	if grant.CurrentPayerMXID() == *identity.inviter && grant.Subject == *identity.subject {
+ 		payer = fluxLookupPayer(c, *identity.subject)
+ 		if payer == nil {
+ 			return
+diff --git a/router/tavern-flux-router.go b/router/tavern-flux-router.go
+--- a/router/tavern-flux-router.go
++++ b/router/tavern-flux-router.go
+@@ -16,6 +16,7 @@
+ 	issuer.POST("/set-model", controller.SetTavernFluxModel)
+ 	issuer.POST("/output-limit", controller.TavernFluxOutputLimit)
+ 	issuer.POST("/renew", controller.RenewTavernFluxRoom)
++	issuer.POST("/handoff", controller.TavernFluxHandoff)
+ 	issuer.GET("/:id", controller.GetTavernFluxIntent)
+ 	issuer.POST("/:id/activate", controller.ActivateTavernFluxIntent)
+ 	owner := flux.Group("", middleware.UserAuth())
+diff --git a/controller/tavern_chat.go b/controller/tavern_chat.go
+--- a/controller/tavern_chat.go
++++ b/controller/tavern_chat.go
+@@ -65,7 +65,7 @@
+ // allowTavernSummary 复核受信 Sakana 实例读到的 Matrix 状态发送人、当前授权和原事件。
+ // 仅在原回复结算后两分钟内允许一次摘要。钱包预留仍需原子复核有效期、房间上限、模型和余额。
+ func allowTavernSummary(c *gin.Context, grant *model.TavernFluxGrant, event, payer string, input, output int) bool {
+-	if grant.RoleID != model.TavernRoleSakana || payer != grant.InviterMXID {
++	if grant.RoleID != model.TavernRoleSakana || payer != grant.CurrentPayerMXID() || !freshSummaryConsent(c, grant) {
+ 		fluxStoreError(c, model.ErrFluxForbidden)
+ 		return false
+ 	}
+diff --git a/model/tavern_flux_handoff.go b/model/tavern_flux_handoff.go
+new file mode 100644
+--- /dev/null
++++ b/model/tavern_flux_handoff.go
+@@ -0,0 +1,206 @@
++package model
++
++import (
++	"errors"
++	"slices"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++)
++
++// TavernFluxHandoff 记录一次十分钟接力。只有开放窗口占用 open_grant_id，成功后只关联一份新授权。
++// 原生邀请仍只在第一份授权上登记，后续各次接力用本表追溯，不覆盖原付款人及在途账单。
++type TavernFluxHandoff struct {
++	ID              string  `gorm:"type:varchar(64);primaryKey"`
++	RoomID          string  `gorm:"type:varchar(255);not null"`
++	RoleID          string  `gorm:"type:varchar(32);not null"`
++	InviteEventID   string  `gorm:"type:varchar(255);not null"`
++	JoinEventID     string  `gorm:"type:varchar(255);not null"`
++	FromGrantID     string  `gorm:"type:varchar(64);not null"`
++	OpenGrantID     *string `gorm:"type:varchar(64);uniqueIndex:ux_tavern_handoff_open"`
++	ToGrantID       *string `gorm:"type:varchar(64);uniqueIndex:ux_tavern_handoff_target"`
++	OpenedBy        string  `gorm:"type:varchar(255);not null"`
++	OwnerOpened     bool    `gorm:"not null"`
++	AcceptedBy      string  `gorm:"type:varchar(255);not null"`
++	Status          string  `gorm:"type:varchar(16);not null"`
++	OpenedAt        int64   `gorm:"not null"`
++	ExpiresAt       int64   `gorm:"not null"`
++	AcceptedAtMS    int64   `gorm:"not null"`
++	ModelID         string  `gorm:"type:varchar(128);not null"`
++	ReasoningEffort string  `gorm:"type:varchar(16);not null"`
++	QuotaLimit      int64   `gorm:"not null"`
++}
++
++// migrateFluxHandoffs 与原角色迁移同事务，只新建缺失的接力表，不自动改写异常结构。
++func migrateFluxHandoffs(tx *gorm.DB) error {
++	const name = "tavern_flux_handoffs"
++	if !tx.Migrator().HasTable(&TavernFluxHandoff{}) {
++		return tx.Migrator().CreateTable(&TavernFluxHandoff{})
++	}
++	cols, err := fluxSQLiteColumns(tx, name)
++	if err != nil {
++		return err
++	}
++	expected := []string{"id", "room_id", "role_id", "invite_event_id", "join_event_id", "from_grant_id", "open_grant_id", "to_grant_id", "opened_by", "owner_opened", "accepted_by", "status", "opened_at", "expires_at", "accepted_at_ms", "model_id", "reasoning_effort", "quota_limit"}
++	if !slices.Equal(fluxColumnNames(cols), expected) || !slices.Equal(fluxPrimaryKey(cols), []string{"id"}) {
++		return errors.New("unexpected Tavern handoff schema")
++	}
++	if err := fluxVerifyIndex(tx, name, "ux_tavern_handoff_open", true, "open_grant_id"); err != nil {
++		return err
++	}
++	return fluxVerifyIndex(tx, name, "ux_tavern_handoff_target", true, "to_grant_id")
++}
++
++// attachHandoff 只对接力新授权加载唯一的生效凭据，不在历史授权和普通邀请上补查。
++func (g *TavernFluxGrant) attachHandoff(db *gorm.DB) error {
++	if g.InviteEventID != nil || len(g.ID) != tavernFluxInviteIDLen {
++		return nil
++	}
++	var h TavernFluxHandoff
++	if err := db.Take(&h, "to_grant_id = ? AND room_id = ? AND role_id = ? AND status = ?", g.ID, g.RoomID, g.RoleID, "accepted").Error; err != nil {
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			return ErrFluxInvalid
++		}
++		return err
++	}
++	if h.AcceptedAtMS <= 0 || h.AcceptedBy == "" || h.InviteEventID == "" || h.FromGrantID == g.ID || h.OpenGrantID != nil || h.QuotaLimit != g.QuotaLimit {
++		return ErrFluxInvalid
++	}
++	g.handoff = &h
++	return nil
++}
++
++// CurrentPayerMXID 返回本次授权确认人；邀请关系仍由 InviterMXID 保存。
++func (g *TavernFluxGrant) CurrentPayerMXID() string {
++	if g.handoff != nil {
++		return g.handoff.AcceptedBy
++	}
++	return g.InviterMXID
++}
++
++// SponsorSinceMS 接力后必须由现付款人在接手后重新开启付费摘要。
++func (g *TavernFluxGrant) SponsorSinceMS() int64 {
++	if g.handoff != nil {
++		return g.handoff.AcceptedAtMS
++	}
++	return 0
++}
++
++// SourceInviteID 供签发端核对当前角色仍在原邀请对应的房间。
++func (g *TavernFluxGrant) SourceInviteID() string {
++	if g.handoff != nil {
++		return g.handoff.InviteEventID
++	}
++	return g.InvitationEventID()
++}
++
++// OpenTavernHandoff 返回与当前配置、本次入房一致且未过期的窗口；其他状态按已关闭处理。
++func OpenTavernHandoff(db *gorm.DB, g *TavernFluxGrant, join string, now int64) (*TavernFluxHandoff, error) {
++	var h TavernFluxHandoff
++	err := db.Take(&h, "open_grant_id = ? AND from_grant_id = ? AND room_id = ? AND role_id = ? AND join_event_id = ? AND status = ? AND expires_at > ? AND model_id = ? AND reasoning_effort = ?", g.ID, g.ID, g.RoomID, g.RoleID, join, "open", now, g.ModelID, g.ReasoningEffort).Error
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	return &h, nil
++}
++
++// activeHandoffGrant 同时核对授权、付款账号、模型和推理档位，禁止跨房、跨角色或过期接手。
++func activeHandoffGrant(tx *gorm.DB, g *TavernFluxGrant, now int64) *gorm.DB {
++	return tx.Model(&TavernFluxGrant{}).Where("id = ? AND active_room_id = ? AND room_id = ? AND role_id = ? AND payer_id = ? AND status = ? AND model_id = ? AND reasoning_effort = ? AND "+TavernFluxActiveDeadlineSQL, g.ID, g.RoomID, g.RoomID, g.RoleID, g.PayerID, TavernFluxActive, g.ModelID, g.ReasoningEffort, now)
++}
++
++// StartTavernHandoff 窗口绑定角色本次入房。重复开启不能延长时间或改变现付款人。
++func StartTavernHandoff(db *gorm.DB, g *TavernFluxGrant, join, actor, request string, owner bool) error {
++	return db.Transaction(func(tx *gorm.DB) error {
++		now := time.Now().Unix()
++		// 先取得写权限并释放已失效的窗口；有效窗口由唯一索引保护。
++		err := tx.Model(&TavernFluxHandoff{}).Where("open_grant_id = ? AND (expires_at <= ? OR join_event_id <> ? OR model_id <> ? OR reasoning_effort <> ?)", g.ID, now, join, g.ModelID, g.ReasoningEffort).
++			Updates(map[string]any{"open_grant_id": nil, "status": "expired"}).Error
++		if err != nil {
++			return err
++		}
++		var live TavernFluxGrant
++		if err = activeHandoffGrant(tx, g, now).Select("id").Take(&live).Error; err != nil {
++			return err
++		}
++		h := TavernFluxHandoff{ID: tavernFluxOneClickID(g.RoomID, actor, "handoff:"+request, g.RoleID), RoomID: g.RoomID, RoleID: g.RoleID, InviteEventID: g.SourceInviteID(), JoinEventID: join,
++			FromGrantID: g.ID, OpenGrantID: &g.ID, OpenedBy: actor, OwnerOpened: owner, Status: "open", OpenedAt: now, ExpiresAt: now + 600, ModelID: g.ModelID, ReasoningEffort: g.ReasoningEffort}
++		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&h)
++		if result.Error != nil {
++			return result.Error
++		}
++		if result.RowsAffected != 1 {
++			return ErrFluxConflict
++		}
++		return nil
++	})
++}
++
++// claimHandoff 取消和接手共用同一条件更新；只有一个操作者能关闭同一窗口。
++func claimHandoff(tx *gorm.DB, g *TavernFluxGrant, h *TavernFluxHandoff, now int64, changes map[string]any) error {
++	result := tx.Model(&TavernFluxHandoff{}).Where("id = ? AND status = ? AND open_grant_id = ? AND expires_at > ? AND join_event_id = ? AND model_id = ? AND reasoning_effort = ?", h.ID, "open", g.ID, now, h.JoinEventID, g.ModelID, g.ReasoningEffort).
++		Where("EXISTS (?)", activeHandoffGrant(tx, g, now).Select("1")).Updates(changes)
++	if result.Error != nil {
++		return result.Error
++	}
++	if result.RowsAffected != 1 {
++		return ErrFluxConflict
++	}
++	return nil
++}
++
++// CancelTavernHandoff 只关闭仍属于本次授权的窗口，不改变钱包和模型。
++func CancelTavernHandoff(db *gorm.DB, g *TavernFluxGrant, h *TavernFluxHandoff) error {
++	return claimHandoff(db, g, h, time.Now().Unix(), map[string]any{"status": "cancelled", "open_grant_id": nil})
++}
++
++// AcceptTavernHandoff 只接收本人已核价的钱包及新上限。先抢占窗口，再在同一事务内释放旧房键、创建新授权。
++func AcceptTavernHandoff(db *gorm.DB, g *TavernFluxGrant, h *TavernFluxHandoff, actor, subject string, payer *User, limit int64, channelID int) error {
++	if payer.Id <= 0 || payer.Id == g.PayerID || actor == g.CurrentPayerMXID() || subject == g.Subject || limit < 0 || limit > TavernFluxMaxQuota || channelID <= 0 {
++		return ErrFluxForbidden
++	}
++	return db.Transaction(func(tx *gorm.DB) error {
++		at := time.Now()
++		now := at.Unix()
++		id := tavernFluxOneClickID(g.RoomID, actor, "sponsor:"+h.ID, g.RoleID)
++		if err := claimHandoff(tx, g, h, now, map[string]any{"status": "accepted", "open_grant_id": nil, "to_grant_id": id, "accepted_by": actor, "accepted_at_ms": at.UnixMilli(), "quota_limit": limit}); err != nil {
++			return err
++		}
++		// SQLite 写入可能等待另一事务；取得写权限后再核实际截止，超时回滚整个切换。
++		now = time.Now().Unix()
++		if now >= h.ExpiresAt || g.Expired(now) {
++			return ErrFluxConflict
++		}
++		// 复核绑定、钱包、用户组和渠道。失效则回滚抢占，不占用或转移任一钱包余额。
++		group := clause.Eq{Column: clause.Column{Name: "group"}, Value: payer.Group}
++		var valid int64
++		err := tx.Model(&User{}).Where("id = ? AND status = ? AND quota > 0", payer.Id, common.UserStatusEnabled).Where(group).
++			Where("EXISTS (?)", tx.Model(&UserOAuthBinding{}).Select("1").Where("provider_id = 1 AND provider_user_id = ? AND user_id = ?", subject, payer.Id)).
++			Where("EXISTS (?)", tx.Model(&Ability{}).Select("1").Where("model = ? AND channel_id = ? AND enabled = ?", g.ModelID, channelID, true).Where(group)).
++			Where("EXISTS (?)", tx.Model(&Channel{}).Select("1").Where("id = ? AND status = ? AND type = ?", channelID, common.ChannelStatusEnabled, constant.ChannelTypeOpenAI)).Count(&valid).Error
++		if err != nil {
++			return err
++		}
++		if valid != 1 {
++			return ErrFluxModelUnavailable
++		}
++		old := activeHandoffGrant(tx, g, now).Updates(map[string]any{"active_room_id": nil, "status": TavernFluxRevoked})
++		if old.Error != nil {
++			return old.Error
++		}
++		if old.RowsAffected != 1 {
++			return ErrFluxConflict
++		}
++		// 不复用旧 grant：老调用仍按原 grant 结算及退款。输出档位为空即 x1，不复制摘要许可。
++		next := TavernFluxGrant{ID: id, RoomID: g.RoomID, ActiveRoomID: &g.RoomID, RoleID: g.RoleID, InviterMXID: g.InviterMXID,
++			Subject: subject, RoomLabel: g.RoomLabel, PayerID: payer.Id, ModelID: g.ModelID, ReasoningEffort: g.ReasoningEffort,
++			Status: TavernFluxActive, QuotaLimit: limit, IntentExpiresAt: now, GrantExpiresAt: -(now + TavernFluxGrantTTL)}
++		return tx.Create(&next).Error
++	})
++}
+diff --git a/controller/tavern_flux_handoff.go b/controller/tavern_flux_handoff.go
+new file mode 100644
+--- /dev/null
++++ b/controller/tavern_flux_handoff.go
+@@ -0,0 +1,144 @@
++package controller
++
++import (
++	"errors"
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/gin-gonic/gin"
++	"gorm.io/gorm"
++	"net/http"
++	"strconv"
++)
++
++// TavernFluxHandoff 是签发端专用入口。浏览器不能传入钱包、原付款人、离房或房主身份。
++func TavernFluxHandoff(c *gin.Context) {
++	identity := &fluxRoomIdentity{}
++	var action, invite, join, expected, request, window *string
++	var owner, left *bool
++	var limit *int64
++	fields := identity.fields()
++	fields["action"], fields["invite_event_id"], fields["join_event_id"] = &action, &invite, &join
++	fields["expected_grant"], fields["owner"], fields["payer_left"] = &expected, &owner, &left
++	fields["request_id"], fields["window_id"], fields["limit_usd_micros"] = &request, &window, &limit
++	if !decodeExactFluxFields(c, fields, "role_id", "expected_grant", "owner", "payer_left", "request_id", "window_id", "limit_usd_micros") ||
++		!identity.valid() || action == nil || join == nil || invite == nil || !fluxEventID.MatchString(*invite) || !fluxEventID.MatchString(*join) {
++		fluxStoreError(c, model.ErrFluxInvalid)
++		return
++	}
++	role, ok := fluxIssuerRole(c, identity.role)
++	if !ok {
++		return
++	}
++	db := model.DB.WithContext(c.Request.Context())
++	now := fluxNow()
++	grant, err := model.GetTavernFluxActiveRoom(db, *identity.room, now, role)
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		if *action == "view" {
++			fluxResult(c, http.StatusOK, gin.H{"active": false})
++		} else {
++			fluxStoreError(c, model.ErrFluxConflict)
++		}
++		return
++	}
++	if err != nil {
++		fluxStoreError(c, err)
++		return
++	}
++	if grant.SourceInviteID() != *invite || grant.CurrentPayerMXID() != "@pl_"+grant.Subject+":"+fluxMatrixServer {
++		fluxStoreError(c, model.ErrFluxConflict)
++		return
++	}
++	h, err := model.OpenTavernHandoff(db, grant, *join, now)
++	if err != nil {
++		fluxStoreError(c, err)
++		return
++	}
++	actor := *identity.inviter
++	mine := actor == grant.CurrentPayerMXID() && *identity.subject == grant.Subject
++	if *action == "view" {
++		// 付款人地址和授权号仅供 Synapse 核验离房和并发条件，客户端只得到本人权限及窗口。
++		data := gin.H{"active": true, "grant": grant.ID, "payer": grant.CurrentPayerMXID(), "mine": mine}
++		if h != nil {
++			data["window_id"], data["expires_at"], data["owner_opened"] = h.ID, h.ExpiresAt, h.OwnerOpened
++			data["model_id"], data["reasoning_effort"] = h.ModelID, h.ReasoningEffort
++		}
++		fluxResult(c, http.StatusOK, data)
++		return
++	}
++	if expected == nil || *expected != grant.ID || owner == nil || left == nil {
++		fluxStoreError(c, model.ErrFluxConflict)
++		return
++	}
++	// 原付款人仍在房时，房主不能代开；原付款人回来后不得继续接受代开窗口。
++	manage := mine || (*owner && *left)
++	if mine {
++		user := fluxLookupPayer(c, grant.Subject)
++		if user == nil {
++			return
++		}
++		if user.Id != grant.PayerID {
++			fluxStoreError(c, model.ErrFluxForbidden)
++			return
++		}
++	}
++	switch *action {
++	case "open":
++		if !manage || h != nil || request == nil || !fluxInviteRequestID.MatchString(*request) || limit != nil || window != nil {
++			fluxStoreError(c, model.ErrFluxConflict)
++			return
++		}
++		err = model.StartTavernHandoff(db, grant, *join, actor, *request, !mine)
++	case "cancel":
++		if !manage || h == nil || window == nil || *window != h.ID || limit != nil || request != nil {
++			fluxStoreError(c, model.ErrFluxConflict)
++			return
++		}
++		err = model.CancelTavernHandoff(db, grant, h)
++	case "accept":
++		if mine || h == nil || window == nil || *window != h.ID || request != nil || limit == nil || (h.OwnerOpened && !*left) {
++			fluxStoreError(c, model.ErrFluxConflict)
++			return
++		}
++		amount, valid := fluxOneClickQuota(*limit, common.QuotaPerUnit)
++		if !valid {
++			fluxError(c, http.StatusBadRequest, "flux_invalid_quota_limit")
++			return
++		}
++		payer := fluxLookupPayer(c, *identity.subject)
++		if payer == nil {
++			return
++		}
++		// 不切换模型，不代为开户；接手使用 x1 核价，实际扣款仍由后续请求逐次预留。
++		channel := fluxSelectableModel(c, payer, grant.ModelID, model.TavernFluxDefaultOutputTokens)
++		if channel == 0 || payer.Quota <= 0 || !fluxValidEffort(grant.ModelID, grant.ReasoningEffort) {
++			fluxStoreError(c, model.ErrFluxModelUnavailable)
++			return
++		}
++		err = model.AcceptTavernHandoff(db, grant, h, actor, *identity.subject, payer, amount, channel)
++	default:
++		fluxStoreError(c, model.ErrFluxInvalid)
++		return
++	}
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		err = model.ErrFluxConflict
++	}
++	if err != nil {
++		fluxStoreError(c, err)
++		return
++	}
++	fluxResult(c, http.StatusOK, gin.H{"ok": true})
++}
++
++// freshSummaryConsent 只允许新付款人在接力完成后亲自授权的摘要；旧授权不需要新请求头。
++func freshSummaryConsent(c *gin.Context, g *model.TavernFluxGrant) bool {
++	cutoff := g.SponsorSinceMS()
++	if cutoff == 0 {
++		return true
++	}
++	values := c.Request.Header.Values("X-Tavern-Summary-At")
++	if len(values) != 1 {
++		return false
++	}
++	at, err := strconv.ParseInt(values[0], 10, 64)
++	return err == nil && at > cutoff && at <= (fluxNow()+5)*1000
++}

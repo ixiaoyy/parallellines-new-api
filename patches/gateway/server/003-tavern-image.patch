@@ -1,0 +1,228 @@
+diff --git a/controller/tavern_chat.go b/controller/tavern_chat.go
+--- a/controller/tavern_chat.go
++++ b/controller/tavern_chat.go
+@@ -17,6 +17,19 @@
+ 
+ // decodeTavernChat 只放宽角色对话。按实际读取的字节限制分块请求，保留未知字段和尾随数据检查。
+ func decodeTavernChat(c *gin.Context) (fluxModelInput, bool) {
++	// 图片必须带独立标识及外层信封；旧网关会拒绝，不会降级为付费纯文本。
++	if markers := c.Request.Header.Values("X-Tavern-Image"); len(markers) > 0 {
++		if len(markers) != 1 || markers[0] != "1" {
++			fluxError(c, http.StatusBadRequest, "flux_invalid_image_request")
++			return fluxModelInput{}, false
++		}
++		return decodeTavernImage(c)
++	}
++	return decodeTavernChatBody(c, http.MaxBytesReader(c.Writer, c.Request.Body, tavernChatBytes))
++}
++
++// decodeTavernChatBody 解析已限定字节数的纯文本部分，保留原严格字段和尾随内容校验。
++func decodeTavernChatBody(c *gin.Context, reader io.Reader) (fluxModelInput, bool) {
+ 	var payload struct {
+ 		fluxModelInput
+ 		SummaryPayer json.RawMessage `json:"summary_payer"`
+@@ -25,7 +38,7 @@
+ 		fluxError(c, http.StatusUnsupportedMediaType, "flux_json_required")
+ 		return fluxModelInput{}, false
+ 	}
+-	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, tavernChatBytes))
++	decoder := json.NewDecoder(reader)
+ 	decoder.DisallowUnknownFields()
+ 	err := decoder.Decode(&payload)
+ 	if err == nil {
+diff --git a/controller/tavern_flux_native.go b/controller/tavern_flux_native.go
+--- a/controller/tavern_flux_native.go
++++ b/controller/tavern_flux_native.go
+@@ -49,6 +49,9 @@
+ }
+ 
+ type fluxModelInput struct {
++	// 仅供网关构造单图输入，不能作为普通文本协议字段直接解码。
++	picture      string
++	pictureBound int
+ 	// 仅在网关内校验机器人从房间状态取得的授权人，不透传给模型。
+ 	summaryPayer        string
+ 	Model               string            `json:"model"`
+@@ -214,7 +217,7 @@
+ 	return service.TavernFluxNativeTextQuota(c, info, usage)
+ }
+ 
+-// fluxNativeCompletion 只发一次受限纯文本调用；候选正文只在本函数缓冲，未结算不写响应。
++// fluxNativeCompletion 只发一次经房间授权的请求；候选正文只在本函数缓冲，未结算不写响应。
+ type fluxReplyDiagnostic struct {
+ 	code, finish string
+ 	replyBytes   int
+@@ -254,10 +257,16 @@
+ 		input.MaxCompletionTokens = &outputBound
+ 	}
+ 	// 档位只来自预留时确认的房间授权，不接受 Bot 在入站请求中指定。
+-	data, err := json.Marshal(struct {
+-		*fluxModelInput
+-		Effort string `json:"reasoning_effort,omitempty"`
+-	}{input, effort})
++	var data []byte
++	var err error
++	if input.picture != "" {
++		data, err = marshalTavernImage(input, effort)
++	} else {
++		data, err = json.Marshal(struct {
++			*fluxModelInput
++			Effort string `json:"reasoning_effort,omitempty"`
++		}{input, effort})
++	}
+ 	if err != nil {
+ 		return nil, nil, 0, errors.New("flux_model_encoding_failed")
+ 	}
+@@ -329,7 +338,7 @@
+ 		return nil, nil, response.StatusCode, errors.New("flux_model_usage_unverifiable")
+ 	}
+ 	var detail dto.Usage
+-	if json.Unmarshal(result.Usage, &detail) != nil || detail.PromptTokensDetails.AudioTokens != 0 || detail.PromptTokensDetails.ImageTokens != 0 ||
++	if json.Unmarshal(result.Usage, &detail) != nil || detail.PromptTokensDetails.AudioTokens != 0 || !validTavernImageUsage(input, verified, &detail) ||
+ 		detail.CompletionTokenDetails.AudioTokens != 0 || detail.CompletionTokenDetails.ImageTokens != 0 ||
+ 		detail.InputTokens != 0 || detail.OutputTokens != 0 || detail.PromptCacheHitTokens != 0 ||
+ 		detail.PromptTokensDetails.CachedCreationTokens != 0 || detail.ClaudeCacheCreation5mTokens != 0 || detail.ClaudeCacheCreation1hTokens != 0 ||
+@@ -400,6 +409,16 @@
+ 		fluxError(c, http.StatusServiceUnavailable, "flux_native_channel_unavailable")
+ 		return
+ 	}
++	// 只对原授权模型和真实渠道核验图片能力，先加入已核准的最大图片输入量，再沿用原钱包预留。
++	if input.picture != "" {
++		bound, verified := tavernImageBound(provider, grant)
++		if !verified {
++			fluxError(c, http.StatusForbidden, "flux_image_unavailable")
++			return
++		}
++		input.pictureBound = bound
++		inputBound += bound
++	}
+ 	reserved, err := fluxReservation(c, provider.info, inputBound, outputBound)
+ 	if err != nil {
+ 		fluxError(c, http.StatusServiceUnavailable, "flux_native_price_unavailable")
+@@ -408,7 +427,7 @@
+ 	if err := model.ReserveTavernFluxWallet(model.DB.WithContext(c.Request.Context()), grant.ID, grant.RoomID, eventID, grant.ModelID, int64(reserved), fluxNow(), grant.RoleID, limit, grant.ReasoningEffort); err != nil {
+ 		// 只有普通点名的有效报价因房间上限或钱包不足被拒时，才把已核验的邀请身份回给本角色。
+ 		// 额度参数越界也会返回 ErrFluxQuota；不能把它、摘要或结算故障误报给付款人。
+-		if !summary && reserved > 0 && reserved <= model.TavernFluxMaxQuota && errors.Is(err, model.ErrFluxQuota) &&
++		if !summary && input.picture == "" && reserved > 0 && reserved <= model.TavernFluxMaxQuota && errors.Is(err, model.ErrFluxQuota) &&
+ 			c.GetHeader("X-Tavern-Payer-Notice") == "1" && grant.PayerID == payer.Id && payer.Id > 0 &&
+ 			fluxSubject.MatchString(grant.Subject) && grant.InviterMXID == "@pl_"+grant.Subject+":"+fluxMatrixServer {
+ 			c.Header("X-Tavern-Notice-Payer", grant.InviterMXID)
+@@ -449,6 +468,9 @@
+ 	if grant.RoleID != model.TavernRoleFlux {
+ 		tokenName = "Tavern " + grant.RoleID
+ 		metadata = map[string]any{"billing_source": service.BillingSourceWallet, "tavern_role": grant.RoleID}
++	}
++	if input.picture != "" {
++		metadata["tavern_image"] = true
+ 	}
+ 	if summary {
+ 		metadata["tavern_summary"] = true
+diff --git a/controller/tavern_image.go b/controller/tavern_image.go
+new file mode 100644
+--- /dev/null
++++ b/controller/tavern_image.go
+@@ -0,0 +1,103 @@
++package controller
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"image/jpeg"
++	"io"
++	"net/http"
++	"os"
++	"strconv"
++
++	"github.com/QuantumNous/new-api/dto"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/gin-gonic/gin"
++)
++
++const maxTavernJPEG = 2 << 20
++
++// decodeTavernImage 只解开新版 Bot 的单图信封。内部角色文本仍经过原 32 KiB 严格解码。
++// 网关不接收图片 URL、Matrix 媒体地址、文件密钥或图片数组。
++func decodeTavernImage(c *gin.Context) (fluxModelInput, bool) {
++	var envelope struct {
++		Chat json.RawMessage `json:"chat"`
++		JPEG string          `json:"jpeg"`
++	}
++	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 3<<20))
++	decoder.DisallowUnknownFields()
++	if c.ContentType() != "application/json" || decoder.Decode(&envelope) != nil || decoder.Decode(new(any)) != io.EOF ||
++		len(envelope.Chat) == 0 || len(envelope.Chat) > tavernChatBytes || len(envelope.JPEG) == 0 || len(envelope.JPEG) > base64.StdEncoding.EncodedLen(maxTavernJPEG) {
++		fluxError(c, http.StatusBadRequest, "flux_invalid_image_request")
++		return fluxModelInput{}, false
++	}
++	chat, ok := decodeTavernChatBody(c, bytes.NewReader(envelope.Chat))
++	if !ok {
++		return fluxModelInput{}, false
++	}
++	// 摘要、付款人提醒与图片请求互斥。只接收已去元数据、缩小并编码的 JPEG。
++	if chat.summaryPayer != "" || c.GetHeader("X-Tavern-Payer-Notice") != "" || !validTavernJPEG(envelope.JPEG) {
++		fluxError(c, http.StatusBadRequest, "flux_invalid_image_request")
++		return fluxModelInput{}, false
++	}
++	chat.picture = envelope.JPEG
++	return chat, true
++}
++
++// validTavernJPEG 先查真实尺寸再完整解码，不将文件名、任意地址或其他格式作为图片处理。
++func validTavernJPEG(text string) bool {
++	raw, err := base64.StdEncoding.Strict().DecodeString(text)
++	if err != nil || len(raw) > maxTavernJPEG || base64.StdEncoding.EncodedLen(len(raw)) != len(text) {
++		return false
++	}
++	size, err := jpeg.DecodeConfig(bytes.NewReader(raw))
++	if err != nil || size.Width < 1 || size.Height < 1 || size.Width > 1280 || size.Height > 1280 {
++		return false
++	}
++	r := bytes.NewReader(raw)
++	_, err = jpeg.Decode(r)
++	return err == nil && r.Len() == 0
++}
++
++// tavernImageBound 以实际渠道和房间模型匹配已复核的图片输入上界。只接受图片计入
++// prompt_tokens、按标准输入同价结算的配置。没有逐项确认的渠道和模型一律关闭。
++func tavernImageBound(provider *fluxChannel, grant *model.TavernFluxGrant) (int, bool) {
++	if (grant.RoleID != model.TavernRoleFlux && grant.RoleID != model.TavernRoleSakana) ||
++		!service.OpenAIStandardBillingEnabled(provider.info) {
++		return 0, false
++	}
++	config := os.Getenv("TAVERN_IMAGE_INPUT_LIMITS")
++	if len(config) == 0 || len(config) > 4096 {
++		return 0, false
++	}
++	var limits map[string]int
++	if json.Unmarshal([]byte(config), &limits) != nil {
++		return 0, false
++	}
++	limit := limits[strconv.Itoa(provider.channel.Id)+":"+grant.ModelID]
++	return limit, limit > 0 && limit <= 65536
++}
++
++// marshalTavernImage 复用已校验的角色设定、问题、输出档位和推理配置，只替换用户消息内容。
++func marshalTavernImage(input *fluxModelInput, effort string) ([]byte, error) {
++	if len(input.Messages) != 2 || input.picture == "" {
++		return nil, errors.New("flux_invalid_image_request")
++	}
++	parts := []any{
++		gin.H{"type": "text", "text": input.Messages[1].Content},
++		gin.H{"type": "image_url", "image_url": gin.H{"url": "data:image/jpeg;base64," + input.picture, "detail": "auto"}},
++	}
++	return json.Marshal(struct {
++		*fluxModelInput
++		Messages []any  `json:"messages"`
++		Effort   string `json:"reasoning_effort,omitempty"`
++	}{input, []any{input.Messages[0], gin.H{"role": "user", "content": parts}}, effort})
++}
++
++// validTavernImageUsage 图片明细若存在，它是已计费输入的子集，不再加一次；纯文本沿用原检查。
++func validTavernImageUsage(input *fluxModelInput, usage *dto.OpenAIStandardUsage, detail *dto.Usage) bool {
++	images := detail.PromptTokensDetails.ImageTokens
++	return images >= 0 && images <= input.pictureBound && images <= usage.InputTokensTotal
++}

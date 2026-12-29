@@ -1,0 +1,18 @@
+diff --git a/controller/tavern_flux_native.go b/controller/tavern_flux_native.go
+--- a/controller/tavern_flux_native.go
++++ b/controller/tavern_flux_native.go
+@@ -406,6 +406,14 @@
+ 		return
+ 	}
+ 	if err := model.ReserveTavernFluxWallet(model.DB.WithContext(c.Request.Context()), grant.ID, grant.RoomID, eventID, grant.ModelID, int64(reserved), fluxNow(), grant.RoleID, limit, grant.ReasoningEffort); err != nil {
++		// 只有普通点名的有效报价因房间上限或钱包不足被拒时，才把已核验的邀请身份回给本角色。
++		// 额度参数越界也会返回 ErrFluxQuota；不能把它、摘要或结算故障误报给付款人。
++		if !summary && reserved > 0 && reserved <= model.TavernFluxMaxQuota && errors.Is(err, model.ErrFluxQuota) &&
++			c.GetHeader("X-Tavern-Payer-Notice") == "1" && grant.PayerID == payer.Id && payer.Id > 0 &&
++			fluxSubject.MatchString(grant.Subject) && grant.InviterMXID == "@pl_"+grant.Subject+":"+fluxMatrixServer {
++			c.Header("X-Tavern-Notice-Payer", grant.InviterMXID)
++		}
++		// 保留原有 402、错误码和 no-store 响应；不把身份写入模型请求或账单。
+ 		fluxStoreError(c, err)
+ 		return
+ 	}

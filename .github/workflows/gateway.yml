@@ -58,16 +58,30 @@ jobs:
           fi
           [[ "$web" == true || "$server" == true ]]
           printf 'web=%s\nserver=%s\n' "$web" "$server" >> "$GITHUB_OUTPUT"
+      - name: Restore pinned base corresponding source cache
+        id: base-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: base.tar.gz
+          key: new-api-base-src-v1-${{ env.BASE }}
       - name: Prepare pinned source and archive before compilation
         run: |
           set -euo pipefail
-          curl -fsSL --connect-timeout 10 --max-time 120 --retry 2 --retry-max-time 200 \
-            "https://github.com/$GITHUB_REPOSITORY/releases/download/$BASE/new-api-$BASE-corresponding-source.tar.gz" -o base.tar.gz
+          if [ ! -s base.tar.gz ]; then
+            curl -fsSL --connect-timeout 10 --max-time 120 --retry 2 --retry-max-time 200 \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$BASE/new-api-$BASE-corresponding-source.tar.gz" -o base.tar.gz
+          fi
           python3 -B scripts/prepare-external-web.py base.tar.gz "$RUNNER_TEMP/prepared" "$GITHUB_SHA"
           mkdir artifacts context context/dist
           # setup-go 的缓存输入限工作区；源码仍在隔离目录中，避免 git apply 误用外层仓库。
           cp "$RUNNER_TEMP/prepared/source/go.sum" gateway.go.sum
           tar -C "$RUNNER_TEMP/prepared" -czf artifacts/source.tar.gz source
+      - name: Save pinned base corresponding source cache
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: base.tar.gz
+          key: new-api-base-src-v1-${{ env.BASE }}
       - uses: actions/setup-go@v5
         if: steps.scope.outputs.server == 'true'
         with:
@@ -75,25 +89,44 @@ jobs:
           cache-dependency-path: gateway.go.sum
       - uses: docker/setup-buildx-action@v3
         if: steps.scope.outputs.server == 'true'
-      - name: Compile the gateway without a frontend tree
-        if: steps.scope.outputs.server == 'true'
+      - uses: oven-sh/setup-bun@v2
+        if: steps.scope.outputs.web == 'true'
+        with:
+          bun-version: '1.4.4'
+      - name: Restore Bun package cache
+        if: steps.scope.outputs.web == 'true'
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ~/.bun/install/cache
+          key: new-api-bun-v1-${{ env.BASE }}-${{ hashFiles('patches/gateway/web/**') }}
+          restore-keys: |
+            new-api-bun-v1-${{ env.BASE }}-
+      - name: Build selected gateway components in parallel
         env:
+          BUILD_SERVER: ${{ steps.scope.outputs.server }}
+          BUILD_WEB: ${{ steps.scope.outputs.web }}
           CGO_ENABLED: '0'
           GOEXPERIMENT: greenteagc
+          VITE_UMAMI_ANALYTICS_ENABLED: ${{ vars.VITE_UMAMI_ANALYTICS_ENABLED || 'false' }}
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/prepared/source"
-          test ! -e web/dist
-          go build -buildvcs=false -mod=readonly -ldflags "-s -w -X github.com/QuantumNous/new-api/common.Version=$VERSION" -o "$GITHUB_WORKSPACE/context/dist/new-api-linux-amd64" .
-          cd "$GITHUB_WORKSPACE"
-          test "$(VERSION='' context/dist/new-api-linux-amd64 --version)" = "$VERSION"
-          cp Dockerfile.runtime context/
-          printf '\nENV WORKSPACE_IMAGE_ENABLED=true\n' >> context/Dockerfile.runtime
-          docker buildx build --platform linux/amd64 --provenance=false --sbom=false -f context/Dockerfile.runtime \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.version=$VERSION" \
-            -t "ghcr.io/$GITHUB_REPOSITORY:$VERSION" --output=type=oci,dest=artifacts/gateway.oci.tar context
-          python3 - <<'PY'
+          server_pid=""
+          web_pid=""
+          if [[ "$BUILD_SERVER" == true ]]; then
+            (
+              set -euo pipefail
+              cd "$RUNNER_TEMP/prepared/source"
+              test ! -e web/dist
+              go build -buildvcs=false -mod=readonly -ldflags "-s -w -X github.com/QuantumNous/new-api/common.Version=$VERSION" -o "$GITHUB_WORKSPACE/context/dist/new-api-linux-amd64" .
+              cd "$GITHUB_WORKSPACE"
+              test "$(VERSION='' context/dist/new-api-linux-amd64 --version)" = "$VERSION"
+              cp Dockerfile.runtime context/
+              printf '\nENV WORKSPACE_IMAGE_ENABLED=true\n' >> context/Dockerfile.runtime
+              docker buildx build --platform linux/amd64 --provenance=false --sbom=false -f context/Dockerfile.runtime \
+                --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+                --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.version=$VERSION" \
+                -t "ghcr.io/$GITHUB_REPOSITORY:$VERSION" --output=type=oci,dest=artifacts/gateway.oci.tar context
+              python3 - <<'PY'
           import hashlib,json,os,tarfile
           from pathlib import Path
           def digest(path):
@@ -107,24 +140,22 @@ jobs:
                         source_sha256=digest('artifacts/source.tar.gz'),binary_sha256=digest('context/dist/new-api-linux-amd64'))
           Path('artifacts/build.json').write_text(json.dumps(record,sort_keys=True)+'\n')
           PY
-      - uses: oven-sh/setup-bun@v2
-        if: steps.scope.outputs.web == 'true'
-        with:
-          bun-version: '1.4.4'
-      - name: Build the browser package once and verify its release layout
-        if: steps.scope.outputs.web == 'true'
-        env:
-          VITE_UMAMI_ANALYTICS_ENABLED: ${{ vars.VITE_UMAMI_ANALYTICS_ENABLED || 'false' }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/prepared/source/web"
-          bun install --frozen-lockfile
-          DISABLE_ESLINT_PLUGIN=true VITE_REACT_APP_VERSION="$VERSION" bun run build
-          grep -qrl "parallellines-new-api/releases/tag/gateway-$GITHUB_SHA" dist/assets
-          printf '\n<!--gateway-ui:%s-->\n' "$GITHUB_SHA" >> dist/index.html
-          (cd dist; find . -type f ! -name '*.map' -printf '%P\0' | tar --null -czf "$GITHUB_WORKSPACE/artifacts/web.tar.gz" -T -)
-          cd "$GITHUB_WORKSPACE"
-          python3 - <<'PY'
+            ) > "$RUNNER_TEMP/server-build.log" 2>&1 &
+            server_pid=$!
+          fi
+          if [[ "$BUILD_WEB" == true ]]; then
+            # 独立目录构建前端，避免与 Go 编译并发访问 source/web/dist。
+            cp -a "$RUNNER_TEMP/prepared/source/web" "$RUNNER_TEMP/prepared/web-build"
+            (
+              set -euo pipefail
+              cd "$RUNNER_TEMP/prepared/web-build"
+              bun install --frozen-lockfile
+              DISABLE_ESLINT_PLUGIN=true VITE_REACT_APP_VERSION="$VERSION" bun run build
+              grep -qrl "parallellines-new-api/releases/tag/gateway-$GITHUB_SHA" dist/assets
+              printf '\n<!--gateway-ui:%s-->\n' "$GITHUB_SHA" >> dist/index.html
+              (cd dist; find . -type f ! -name '*.map' -printf '%P\0' | tar --null -czf "$GITHUB_WORKSPACE/artifacts/web.tar.gz" -T -)
+              cd "$GITHUB_WORKSPACE"
+              python3 - <<'PY'
           import os,runpy,tempfile
           from pathlib import Path
           ops=runpy.run_path('deploy/release-web.py')
@@ -133,6 +164,21 @@ jobs:
               target=ops['stage'](Path(site),archive,ops['digest'](archive),os.environ['GITHUB_SHA'])
               ops['read_inventory'](target)
           PY
+            ) > "$RUNNER_TEMP/web-build.log" 2>&1 &
+            web_pid=$!
+          fi
+          status=0
+          if [[ -n "$server_pid" ]]; then
+            if ! wait "$server_pid"; then status=1; fi
+            echo "=== Server build log ==="
+            cat "$RUNNER_TEMP/server-build.log"
+          fi
+          if [[ -n "$web_pid" ]]; then
+            if ! wait "$web_pid"; then status=1; fi
+            echo "=== Web build log ==="
+            cat "$RUNNER_TEMP/web-build.log"
+          fi
+          exit "$status"
       - run: cd artifacts && sha256sum * > SHA256SUMS
       - uses: actions/upload-artifact@v4
         id: delivery
